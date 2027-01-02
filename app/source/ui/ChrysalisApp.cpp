@@ -42,6 +42,13 @@ int activeGridCols(const Config& cfg) {
     return std::clamp(cfg.gridColumns, 4, 7);
 }
 
+// Switch titles use TrophyNX unless the user reassigned them to a retro console or Homebrew.
+bool entryUsesTrophyNx(const LibraryEntry& e) {
+    return e.kind == EntryKind::SwitchTitle &&
+           e.ticoSystem.empty() &&
+           !(e.hasConsoleOverride && e.platform == "Homebrew");
+}
+
 struct GridLayoutMetrics {
     int   cols = 5;
     float tileSz = 166.f;
@@ -254,6 +261,8 @@ bool ChrysalisApp::onCreate() {
         }
         draw::setNativeSwitchGlyphFont(m_fonts.swGlyphsNative ? &m_fonts.swGlyphs : nullptr);
     }
+    // Sync native 1080p Docked presentation + crisp 1.5x font scale before Frame 0 (0% handheld impact!)
+    syncDockedPresentation();
 
     // Load compact 2x Retina UI/Dock icon atlas & active platform logo atlas (~1.4 MiB total VRAM)
     if (m_uiIconAtlas.loadFromFile(gpu, ren, assetPath("icons/ui_icons_atlas.png"), /*maxSide=*/0)) {
@@ -281,6 +290,8 @@ bool ChrysalisApp::onCreate() {
     m_sgdb.setHighQuality(m_cfg.heroHighQuality);
     m_sgdb.setCoverPreloadEnabled(m_cfg.layoutMode == HomeLayoutMode::CinemaCovers);
     m_ra.initialize(m_cfg.raUsername, m_cfg.raApiKey);
+    m_lastTrophyAccountHex = m_sys.activeAccountUidHex();
+    m_trophy.initialize(m_sys.activeAccountUid());
     m_social.initialize(m_cfg);
     m_updater.initialize(!m_safeModeRecovery && m_cfg.autoCheckUpdates);
     m_hbUpdater.initialize();
@@ -360,6 +371,7 @@ void ChrysalisApp::onDestroy() {
     m_spotify.requestStop();
     m_sgdb.requestStop();
     m_ra.requestStop();
+    m_trophy.requestStop();
     m_social.requestStop();
     m_updater.requestStop();
     m_album.requestStop();
@@ -425,7 +437,10 @@ void ChrysalisApp::onDestroy() {
         Config::shutdownWriter();
     });
     const long long msSgdb = measure([&] { m_sgdb.shutdown(); });
-    const long long msRa   = measure([&] { m_ra.shutdown(); });
+    const long long msRa   = measure([&] {
+        m_ra.shutdown();
+        m_trophy.shutdown();
+    });
     const long long msSoc  = measure([&] { m_social.shutdown(); });
     const long long msUpd  = measure([&] { m_updater.shutdown(); });
     const long long msDisc = measure([&] {
@@ -501,18 +516,61 @@ void ChrysalisApp::reloadPlatformBadgeAtlas() {
     }
 
     draw::setPlatformBadgeAtlases(nullptr, nullptr, nullptr, tileStyle, folderAtlas);
+
+    // Pass 1: Unload unneeded atlases FIRST and immediately reclaim their GPU memory
+    // so switching between two ~4.4 MiB HD atlases (e.g. White -> Full-Color) never hits m_imageBudget!
+    bool unloadedAny = false;
+    bool needAnyLoad = false;
     for (int i = 0; i < 3; ++i) {
-        if (need[i]) {
-            if (!m_badgeAtlases[i].valid()) {
-                nxui::Texture nextTex;
-                if (nextTex.loadFromFile(app().gpu(), app().renderer(), assetPath(kAtlasFiles[i]), /*maxSide=*/0)) {
-                    m_badgeAtlases[i] = std::move(nextTex);
-                }
-            }
-        } else if (m_badgeAtlases[i].valid()) {
+        if (!need[i] && m_badgeAtlases[i].valid()) {
             m_badgeAtlases[i] = nxui::Texture{};
+            unloadedAny = true;
+        } else if (need[i] && !m_badgeAtlases[i].valid()) {
+            needAnyLoad = true;
         }
     }
+    if (unloadedAny && needAnyLoad) {
+#ifdef NXUI_BACKEND_DEKO3D
+        app().gpu().waitForTextureUploads();
+        app().gpu().waitIdle();
+        app().gpu().pumpRetiredImageMemory(true);
+        app().renderer().reclaimReleasedTextureSlotsAfterIdle();
+#endif
+    }
+
+    // Pass 2: Load needed atlases; if VRAM is tight mid-session (e.g. 1080p fonts + icons),
+    // trim font caches & reclaim retired GPU memory once and retry so logos never silently fall back to text.
+    bool trimmedForRetry = false;
+    for (int i = 0; i < 3; ++i) {
+        if (!need[i] || m_badgeAtlases[i].valid()) continue;
+        const std::string path = assetPath(kAtlasFiles[i]);
+        nxui::Texture nextTex;
+        bool ok = nextTex.loadFromFile(app().gpu(), app().renderer(), path, /*maxSide=*/0);
+        if (!ok && !trimmedForRetry) {
+            trimmedForRetry = true;
+            auto trimFont = [](nxui::Font& f) { f.trimCache(48, 1024u * 1024u); };
+            trimFont(m_fonts.title);
+            trimFont(m_fonts.heading);
+            trimFont(m_fonts.body);
+            trimFont(m_fonts.small);
+            trimFont(m_fonts.micro);
+            trimFont(m_fonts.icons);
+            trimFont(m_fonts.swGlyphs);
+#ifdef NXUI_BACKEND_DEKO3D
+            app().gpu().waitForTextureUploads();
+            app().gpu().waitIdle();
+            app().gpu().pumpRetiredImageMemory(true);
+            app().renderer().reclaimReleasedTextureSlotsAfterIdle();
+#endif
+            ok = nextTex.loadFromFile(app().gpu(), app().renderer(), path, /*maxSide=*/0);
+        }
+        if (ok) {
+            m_badgeAtlases[i] = std::move(nextTex);
+        } else {
+            SteamGridDbClient::logDiag("[badges] FAILED to load atlas %s", path.c_str());
+        }
+    }
+
     draw::setPlatformBadgeAtlases(&m_badgeAtlases[0], &m_badgeAtlases[1], &m_badgeAtlases[2],
                                   tileStyle, folderAtlas);
     draw::setDockIconStyle(m_cfg.dockIconStyle);
@@ -520,6 +578,10 @@ void ChrysalisApp::reloadPlatformBadgeAtlas() {
 
 void ChrysalisApp::openFolderEntry(const LibraryEntry& folder) {
     const std::string folderId = folder.folderId;
+    if (folderId == "locked" && m_cfg.hasVaultPin()) {
+        openDiscordPinModal(DiscordPinMode::VaultUnlock);
+        return;
+    }
     m_activeFolder = folderId;
     // Mark current folder tile as already hovered so returning via B doesn't re-fire hover immediately
     m_consoleHoverKey = folder.key;
@@ -545,6 +607,68 @@ void ChrysalisApp::openFolderEntry(const LibraryEntry& folder) {
         m_audio.play(SoundId::Folder);
     }
     triggerHapticTick(0.08f, 14);
+}
+
+void ChrysalisApp::openVaultFolderUnlocked() {
+    m_settingsOpen = false;
+    m_screen = ActiveScreen::Home;
+    m_dockFocused = false;
+    m_searchQuery.clear();
+    m_activeFolder = "locked";
+    m_consoleHoverKey = "fld:locked";
+    m_consoleHoverSlug.clear();
+    m_consoleHoverTimer = 0.f;
+    m_consoleHoverFired = true;
+    rebuildVisibleList(false);
+    m_targetScrollX = 0.f;
+    m_targetGridScrollY = 0.f;
+    m_deckTargetScrollX = 0.f;
+    m_audio.play(SoundId::Folder);
+    triggerHapticTick(0.08f, 14);
+    app().requestRedraw();
+}
+
+void ChrysalisApp::requestToggleLockForEntry(const std::string& key, const std::string& dispTitle) {
+    if (key.empty()) return;
+    if (m_cfg.isLocked(key)) {
+        m_cfg.setLocked(key, false);
+        if (m_screen == ActiveScreen::GameDetails) {
+            m_screen = ActiveScreen::Home;
+            m_cachedSoftInfoKey.clear();
+        }
+        invalidateSettingsRowsCache();
+        rebuildVisibleList(false);
+        m_audio.play(SoundId::ToggleOff);
+        triggerHapticTick(0.07f, 14);
+        showToast("Unlocked " + dispTitle, 2.2f);
+        return;
+    }
+    if (!m_cfg.hasVaultPin()) {
+        m_pinPendingLockKey = key;
+        m_pinPendingLockTitle = dispTitle;
+        openDiscordPinModal(DiscordPinMode::VaultSetNew);
+        return;
+    }
+    m_cfg.setLocked(key, true);
+    if (m_screen == ActiveScreen::GameDetails) {
+        m_screen = ActiveScreen::Home;
+        m_cachedSoftInfoKey.clear();
+    }
+    invalidateSettingsRowsCache();
+    rebuildVisibleList(false);
+    m_audio.play(SoundId::ToggleOn);
+    triggerHapticTick(0.08f, 16);
+    showToast("Locked " + dispTitle + " in Vault", 2.2f);
+}
+
+void ChrysalisApp::relockVaultIfOpen() {
+    if (m_activeFolder != "locked") return;
+    m_activeFolder.clear();
+    if (m_screen == ActiveScreen::GameDetails) {
+        m_screen = ActiveScreen::Home;
+        m_cachedSoftInfoKey.clear();
+    }
+    rebuildVisibleList(false);
 }
 
 void ChrysalisApp::updateConsoleFolderAudio(float dt) {
@@ -638,11 +762,18 @@ bool ChrysalisApp::isEntrySuspended(const LibraryEntry& e) const {
 std::string ChrysalisApp::suspendedDisplayName() const {
     if (!m_daemon.hasSuspendedApp()) return {};
     if (m_daemon.suspendedIsHomebrew()) {
+        if (!m_daemon.suspendedHomebrewKey().empty() &&
+            m_cfg.isLocked(m_daemon.suspendedHomebrewKey()) && m_activeFolder != "locked") {
+            return "Locked Software";
+        }
         return m_daemon.suspendedHomebrewTitle().empty()
             ? "Homebrew App"
             : m_daemon.suspendedHomebrewTitle();
     }
     if (const LibraryEntry* ent = m_lib.findByTitleId(m_daemon.suspendedAppId())) {
+        if (m_cfg.isLocked(ent->key) && m_activeFolder != "locked") {
+            return "Locked Software";
+        }
         return LibraryManager::displayTitle(*ent, m_cfg);
     }
     return "Current Software";
@@ -652,14 +783,24 @@ bool ChrysalisApp::wantsActiveFrameRate() const {
     if (m_snapshotsVideoOpen && m_videoPlayer.isOpen() && !m_videoPlayer.isPaused()) return true;
     if (m_updater.isBusy() || m_hbUpdater.isBusy()) return true;
 
-    // Slide / fade transitions
-    if (m_settingsSlide > 0.005f && m_settingsSlide < 0.995f) return true;
-    if (m_socialSlide > 0.005f && m_socialSlide < 0.995f) return true;
-    if (m_chatSlide > 0.005f && m_chatSlide < 0.995f) return true;
-    if (m_musicSlide > 0.005f && m_musicSlide < 0.995f) return true;
-    if (m_quickDrawerSlide > 0.005f && m_quickDrawerSlide < 0.995f) return true;
-    if (m_quickActAnim > 0.005f && m_quickActAnim < 0.995f) return true;
+    // Slide / fade transitions (always stay active while opening from 0.0f or closing to 0.0f!)
+    if (m_settingsOpen ? (m_settingsSlide < 0.995f) : (m_settingsSlide > 0.005f)) return true;
+    if (m_socialOpen   ? (m_socialSlide   < 0.995f) : (m_socialSlide   > 0.005f)) return true;
+    if ((m_socialOpen && m_chatOpen) ? (m_chatSlide < 0.995f) : (m_chatSlide > 0.005f)) return true;
+    if (m_musicOpen    ? (m_musicSlide    < 0.995f) : (m_musicSlide    > 0.005f)) return true;
+    if ((m_overlay == OverlayScreen::QuickDrawer)  ? (m_quickDrawerSlide < 0.995f) : (m_quickDrawerSlide > 0.005f)) return true;
+    if ((m_overlay == OverlayScreen::QuickActions) ? (m_quickActAnim     < 0.995f) : (m_quickActAnim     > 0.005f)) return true;
     if (m_screen == ActiveScreen::GameDetails && m_detailsFade < 0.995f) return true;
+
+    // Keep 60 Hz while Discord drawer is actively connecting / draining READY burst / QR login
+    if (m_socialOpen) {
+        const auto dcSt = m_discord.state();
+        if (dcSt == DiscordService::State::Connecting ||
+            dcSt == DiscordService::State::QrLogin ||
+            dcSt == DiscordService::State::TokenLogin) {
+            return true;
+        }
+    }
 
     // Scroll & cover-flow glide animations
     if (std::abs(m_scrollX - m_targetScrollX) > 0.5f) return true;
@@ -714,7 +855,7 @@ bool ChrysalisApp::wantsActiveFrameRate() const {
 
     // Active temporary banners, move mode bob, charge rings, haptic pulse, console hover debounce/synth, gleam/folder anim
     if (m_toastTimer > 0.f || m_greetingTimer > 0.f || m_discordAlertTimer > 0.f ||
-        m_companionEventFlash > 0.f || m_consoleHoverTimer > 0.f ||
+        m_discordPinShake > 0.f || m_companionEventFlash > 0.f || m_consoleHoverTimer > 0.f ||
         m_audio.hasPendingAsyncWork() ||
         m_tileGleamTimer > 0.005f || m_folderTransAnim < 0.995f ||
         m_movingIcon || m_holdAActive || m_touchHoldTileIdx >= 0 ||
@@ -1101,6 +1242,7 @@ void ChrysalisApp::rebuildFolderPeekCache() {
 
     for (const auto* f : folders) {
         const std::string& fid = f->folderId;
+        if (fid == "locked") continue; // Privacy: never expose locked game icons on HOME folder cover!
         auto& vec = m_folderPeekEntries[fid];
         vec.reserve(4);
 
@@ -1109,6 +1251,7 @@ void ChrysalisApp::rebuildFolderPeekCache() {
             try { idx = std::stoi(fid.substr(7)); } catch (...) {}
             if (idx >= 0 && idx < static_cast<int>(m_cfg.customFolders.size())) {
                 for (const auto& k : m_cfg.customFolders[idx].keys) {
+                    if (m_cfg.isLocked(k)) continue;
                     if (const LibraryEntry* cp = m_lib.findByKey(k)) {
                         if (cp->kind != EntryKind::Folder) {
                             vec.push_back(const_cast<LibraryEntry*>(cp));
@@ -1123,18 +1266,23 @@ void ChrysalisApp::rebuildFolderPeekCache() {
         const bool isTico = (fid.rfind("tico:", 0) == 0);
         const std::string ticoSys = isTico ? fid.substr(5) : std::string{};
         for (const auto& up : m_lib.allItems()) {
-            if (!up || up->kind == EntryKind::Folder || m_cfg.isHidden(up->key)) continue;
+            if (!up || up->kind == EntryKind::Folder || m_cfg.isPubliclyExcluded(up->key)) continue;
             bool match = false;
             if (fid == "fav") {
                 match = (up->titleId != 0 && m_cfg.isFavorite(up->titleId));
             } else if (fid == "switch") {
-                match = (up->kind == EntryKind::SwitchTitle);
+                match = up->hasConsoleOverride
+                    ? (up->ticoSystem.empty() && up->platform == "Switch")
+                    : (up->kind == EntryKind::SwitchTitle);
             } else if (fid == "hb") {
-                match = (up->kind == EntryKind::HomebrewNro);
+                match = up->hasConsoleOverride
+                    ? (up->ticoSystem.empty() && up->platform == "Homebrew")
+                    : (up->kind == EntryKind::HomebrewNro);
             } else if (fid == "retro") {
                 match = m_lib.isRetroEntry(*up);
             } else if (isTico) {
-                match = (up->kind == EntryKind::TicoRom && up->ticoSystem == ticoSys);
+                match = (!(up->kind == EntryKind::HomebrewNro && up->hasForwarder) &&
+                         up->ticoSystem == ticoSys);
             }
             if (!match) continue;
             vec.push_back(up.get());
@@ -1145,7 +1293,8 @@ void ChrysalisApp::rebuildFolderPeekCache() {
 
 std::vector<const nxui::Texture*> ChrysalisApp::collectFolderPeekIcons(const LibraryEntry& folder) {
     std::vector<const nxui::Texture*> out;
-    if (m_cfg.folderCoverStyle != 0 || folder.kind != EntryKind::Folder || folder.folderId.empty()) {
+    if (m_cfg.folderCoverStyle != 0 || folder.kind != EntryKind::Folder ||
+        folder.folderId.empty() || folder.folderId == "locked") {
         return out;
     }
     auto it = m_folderPeekEntries.find(folder.folderId);
@@ -1400,7 +1549,8 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
                 seen.reserve(m_visible.size() + 64);
                 for (const auto* e : m_visible) if (e) seen.insert(e->key);
                 for (const auto& up : m_lib.allItems()) {
-                    if (!up || up->kind != EntryKind::TicoRom || m_cfg.isHidden(up->key)) continue;
+                    if (!up || up->kind == EntryKind::Folder || m_cfg.isPubliclyExcluded(up->key)) continue;
+                    if (!m_lib.isRetroEntry(*up)) continue;
                     if (seen.insert(up->key).second) m_visible.push_back(up.get());
                 }
                 sortCategoryGames(m_visible);
@@ -1415,7 +1565,7 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
             case CategoryFilter::Playing: {
                 m_visible.clear();
                 for (const auto& up : m_lib.allItems()) {
-                    if (!up || up->kind == EntryKind::Folder || m_cfg.isHidden(up->key)) continue;
+                    if (!up || up->kind == EntryKind::Folder || m_cfg.isPubliclyExcluded(up->key)) continue;
                     if (up->kind == EntryKind::HomebrewNro && up->hasForwarder) continue;
                     if (m_cfg.getGameStatus(up->key) == static_cast<uint8_t>(GameStatus::Playing) ||
                         isEntrySuspended(*up)) {
@@ -1428,7 +1578,7 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
             case CategoryFilter::Backlog: {
                 m_visible.clear();
                 for (const auto& up : m_lib.allItems()) {
-                    if (!up || up->kind == EntryKind::Folder || m_cfg.isHidden(up->key)) continue;
+                    if (!up || up->kind == EntryKind::Folder || m_cfg.isPubliclyExcluded(up->key)) continue;
                     if (up->kind == EntryKind::HomebrewNro && up->hasForwarder) continue;
                     if (m_cfg.getGameStatus(up->key) == static_cast<uint8_t>(GameStatus::Backlog)) {
                         m_visible.push_back(up.get());
@@ -1464,7 +1614,7 @@ void ChrysalisApp::rebuildVisibleList(bool preserveSelection, const std::string&
             }
         } else if (m_activeFolder.empty() && m_categoryFilter == CategoryFilter::All) {
             for (const auto& up : m_lib.allItems()) {
-                if (up && isEntrySuspended(*up)) {
+                if (up && isEntrySuspended(*up) && !m_cfg.isLocked(up->key)) {
                     m_visible.insert(m_visible.begin(), up.get());
                     break;
                 }
@@ -2021,6 +2171,22 @@ void ChrysalisApp::enterSleepState() {
     }
     m_holdAActive = false;
     m_touchHoldTileIdx = -1;
+    if (m_discordPinOpen) {
+        m_discordPinOpen = false;
+        m_discordPinDigits.clear();
+        m_discordPinFirstEntry.clear();
+        m_discordPinError.clear();
+        m_pinPendingLockKey.clear();
+        m_pinPendingLockTitle.clear();
+    }
+    if (m_cfg.hasDiscordPinLock() && m_socialOpen) {
+        m_socialOpen = false;
+        m_chatOpen = false;
+        m_socialFocus = 0;
+        m_socialSlide = 0.f;
+        m_chatSlide = 0.f;
+    }
+    relockVaultIfOpen();
     m_idleSeconds = 0.f;
     m_oledDimAlpha = 0.f;
     m_sleeping = true;
@@ -2072,6 +2238,8 @@ void ChrysalisApp::wakeFromSleepState() {
     // (CardsNX pattern): destroying the live NWindow swapchain across sleep desyncs
     // Horizon's binder queue and causes 2359-0001 (DkResult_Fail) in presentImage!
     app().setSleeping(false);
+    // Sync live dock/undock state before the first wake frame renders (in case docked/undocked while asleep)
+    syncDockedPresentation();
     // V1-H17: Re-sync cached UTC/TZ clock immediately after console wake!
     chrysalis::clock::reseedFromLibnx();
     m_sys.forcePollNow();
@@ -2124,6 +2292,20 @@ void ChrysalisApp::requestSystemSleep() {
         triggerTestRumble(-1);
         sendTactileVibPulse(0.f);
     }
+    if (m_discordPinOpen) {
+        m_discordPinOpen = false;
+        m_discordPinDigits.clear();
+        m_discordPinFirstEntry.clear();
+        m_discordPinError.clear();
+        m_pinPendingLockKey.clear();
+        m_pinPendingLockTitle.clear();
+    }
+    if (m_socialOpen && m_cfg.hasDiscordPinLock()) {
+        m_socialOpen = false;
+        m_socialSlide = 0.f;
+        resetDiscordSessionUiState();
+    }
+    relockVaultIfOpen();
     if (m_configLoaded) {
         m_cfg.saveSync();
     }
@@ -2160,8 +2342,8 @@ void ChrysalisApp::processDaemonNotifications() {
                 }
                 if (m_settingsOpen || m_socialOpen || m_musicOpen || m_screen != ActiveScreen::Home ||
                     m_overlay != OverlayScreen::None || m_quickDrawerSlide > 0.05f ||
-                    m_confirmOpen || m_kbdOpen || m_ctrlTestOpen || m_powerMenuOpen ||
-                    m_accPickerOpen || m_artPickerOpen || m_heroCropOpen || m_folderPickerOpen ||
+                    m_confirmOpen || m_discordPinOpen || m_kbdOpen || m_ctrlTestOpen || m_powerMenuOpen ||
+                    m_accPickerOpen || m_artPickerOpen || m_heroCropOpen || m_folderPickerOpen || m_consolePickerOpen ||
                     m_snapshotsVideoOpen || m_playlistPickerOpen || m_socialQrModal || m_quickReplyOpen ||
                     m_dockFocused || m_categoryBarFocused || m_categoryFilter != CategoryFilter::All ||
                     !m_activeFolder.empty() || !m_searchQuery.empty()) {
@@ -2188,6 +2370,10 @@ void ChrysalisApp::processDaemonNotifications() {
                     m_quickActAnim = 0.f;
                     m_confirmOpen = false;
                     m_confirmAction = nullptr;
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinError.clear();
                     m_kbdOpen = false;
                     m_kbdOnSubmit = nullptr;
                     m_kbdAllowEmpty = false;
@@ -2199,6 +2385,7 @@ void ChrysalisApp::processDaemonNotifications() {
                     m_artGameSearchOpen = false;
                     m_heroCropOpen = false;
                     m_folderPickerOpen = false;
+                    m_consolePickerOpen = false;
                     m_playlistPickerOpen = false;
                     m_socialQrModal = false;
                     m_quickReplyOpen = false;
@@ -2241,6 +2428,7 @@ void ChrysalisApp::processDaemonNotifications() {
             case M::ApplicationSuspended:
                 m_daemon.setSuspendedAppId(n.app_id);
                 m_sys.refreshTicoPlaytimeAsync();
+                m_trophy.refreshAsync(m_sys.activeAccountUid());
                 rebuildVisibleList(false);
                 if (m_cfg.returnAnimStyle != 2) {
                     if (m_lockScreenOpen) m_returnCapPendingOnUnlock = true;
@@ -2251,6 +2439,7 @@ void ChrysalisApp::processDaemonNotifications() {
             case M::ApplicationExited:
                 m_daemon.setSuspendedAppId(0);
                 m_sys.refreshTicoPlaytimeAsync();
+                m_trophy.refreshAsync(m_sys.activeAccountUid());
                 rebuildVisibleList(true);
                 app().requestRedraw();
                 break;
@@ -2290,6 +2479,20 @@ void ChrysalisApp::processDaemonNotifications() {
             case M::ShowLock:
                 if (m_movingIcon) cancelMoveIcon(true);
                 closeSnapshotsVideo();
+                if (m_discordPinOpen) {
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinError.clear();
+                    m_pinPendingLockKey.clear();
+                    m_pinPendingLockTitle.clear();
+                }
+                if (m_socialOpen && m_cfg.hasDiscordPinLock()) {
+                    m_socialOpen = false;
+                    m_socialSlide = 0.f;
+                    resetDiscordSessionUiState();
+                }
+                relockVaultIfOpen();
                 if (m_ctrlRumbleTimer > 0.f || m_hapticTimer > 0.f) {
                     m_ctrlRumbleTimer = 0.f;
                     m_hapticTimer = 0.f;
@@ -2307,6 +2510,7 @@ void ChrysalisApp::processDaemonNotifications() {
                 break;
             case M::OperationModeChanged:
                 chrysalis::display::applyScreenFit(static_cast<int>(n.payload));
+                syncDockedPresentation(static_cast<int>(n.payload));
                 break;
             case M::OperationFailed:
                 showToast("Horizon operation failed (error 0x" +
@@ -2364,6 +2568,85 @@ void ChrysalisApp::refreshDetailsRaCache(const LibraryEntry* sel) {
     }
 }
 
+void ChrysalisApp::refreshDetailsTrophyCache(const LibraryEntry* sel) {
+    const uint64_t rev = m_trophy.revision();
+    const uint64_t tid = (sel && entryUsesTrophyNx(*sel)) ? sel->titleId : 0ULL;
+    const int gcnt = m_trophy.globalGameCount();
+    m_cachedGlobalTrophyCount = gcnt;
+    if (m_detailsGlobalTrophy) {
+        if (gcnt > 0) m_globalTrophyGameIdx = std::clamp(m_globalTrophyGameIdx, 0, gcnt - 1);
+        else m_globalTrophyGameIdx = 0;
+        if (m_cachedGlobalTrophyRev != rev || m_cachedGlobalTrophyIdx != m_globalTrophyGameIdx) {
+            m_cachedGlobalTrophyRev = rev;
+            m_cachedGlobalTrophyIdx = m_globalTrophyGameIdx;
+            m_cachedGlobalTrophyProg = m_trophy.getGlobalGame(m_globalTrophyGameIdx);
+        }
+    } else {
+        if (m_cachedDetailsTrophyTid != tid || m_cachedDetailsTrophyRev != rev) {
+            m_cachedDetailsTrophyTid = tid;
+            m_cachedDetailsTrophyRev = rev;
+            m_cachedDetailsTrophyFound = false;
+            m_cachedDetailsTrophyProg = {};
+            if (tid != 0) {
+                m_cachedDetailsTrophyProg = m_trophy.getForTitle(tid, m_cachedDetailsTrophyFound);
+            }
+        }
+    }
+}
+
+void ChrysalisApp::syncDockedPresentation(int operationMode) {
+    int resolved = operationMode;
+    if (resolved >= 0) {
+        chrysalis::display::setLiveOperationMode(resolved);
+    } else {
+        resolved = chrysalis::display::queryLiveOperationMode();
+    }
+    m_lastOpMode = resolved;
+    chrysalis::display::applyScreenFit(resolved);
+
+    const bool isDocked = (resolved == static_cast<int>(AppletOperationMode_Console));
+    const bool want1080 = isDocked && m_cfg.docked1080p && app().gpu().is1080pCapable();
+    bool changed = app().gpu().setDockedPresentation(want1080);
+
+    const float targetScale = app().gpu().is1080pActive() ? 1.5f : 1.0f;
+    changed = m_fonts.title.setRasterScale(targetScale)    || changed;
+    changed = m_fonts.heading.setRasterScale(targetScale)  || changed;
+    changed = m_fonts.body.setRasterScale(targetScale)     || changed;
+    changed = m_fonts.small.setRasterScale(targetScale)    || changed;
+    changed = m_fonts.micro.setRasterScale(targetScale)    || changed;
+    changed = m_fonts.icons.setRasterScale(targetScale)    || changed;
+    changed = m_fonts.swGlyphs.setRasterScale(targetScale) || changed;
+
+    m_sysSet.docked = isDocked;
+    m_sysSet.docked1080pCapable = app().gpu().is1080pCapable();
+    m_sysSet.docked1080pActive  = app().gpu().is1080pActive();
+    if (chrysalisHeapSizeBytes) {
+        m_sysSet.heapMiB = static_cast<int>(chrysalisHeapSizeBytes() / (1024u * 1024u));
+    }
+
+    if (changed) {
+        m_heroBlurCacheValid = false;
+        invalidateSettingsRowsCache();
+        app().requestRedraw();
+    }
+}
+
+void ChrysalisApp::launchTrophyNxApp() {
+    const std::string nro = m_trophy.nroPath();
+    if (nro.empty()) {
+        showToast("TrophyNX.nro not found in sdmc:/switch/", 2.6f);
+        m_audio.play(SoundId::Back);
+        return;
+    }
+    LibraryEntry tmp{};
+    tmp.kind = EntryKind::HomebrewNro;
+    tmp.key = "hb:" + nro;
+    tmp.title = "TrophyNX";
+    tmp.platform = "Homebrew";
+    tmp.nroPath = nro;
+    launchSelectedEntry(tmp);
+}
+
 void ChrysalisApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
     m_albumScanStarted = true;
     m_album.startScan(); // Always pick up newly captured screenshots/clips in the background!
@@ -2375,6 +2658,7 @@ void ChrysalisApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
     m_detailsGlobalActivity = (tab == DetailsTab::ActivityLog &&
                                (!selectedEntry() || selectedEntry()->kind == EntryKind::Folder));
     m_detailsGlobalRa = globalRa;
+    m_detailsGlobalTrophy = false;
     m_infoShotIdx = 0;
     m_achFocusIdx = 0;
     m_achScrollRow = 0;
@@ -2382,6 +2666,9 @@ void ChrysalisApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
     m_gameManageCursor = 0;
     m_gameManageScroll = 0;
     if (const LibraryEntry* sel = selectedEntry(); sel && sel->kind != EntryKind::Folder) {
+        if (entryUsesTrophyNx(*sel)) {
+            m_trophy.refreshAsync(m_sys.activeAccountUid());
+        }
         m_lib.enrichEntryMetadata(sel->key);
         if (m_cachedSoftInfoKey != sel->key) {
             // Non-blocking async SoftwareStorageInfo query (fixes #234 P1 UI-thread stall!)
@@ -2393,10 +2680,12 @@ void ChrysalisApp::openDetailsForSelected(DetailsTab tab, bool globalRa) {
             }
         }
         refreshDetailsRaCache(sel);
+        refreshDetailsTrophyCache(sel);
     } else {
         m_cachedSoftInfo = {};
         m_cachedSoftInfoKey.clear();
         refreshDetailsRaCache(nullptr);
+        refreshDetailsTrophyCache(nullptr);
     }
     m_screen = ActiveScreen::GameDetails;
     m_audio.play(SoundId::OpenModal);
@@ -2939,6 +3228,17 @@ void ChrysalisApp::onUpdate(float dt) {
     // Live QR Phone Companion events (keys, home wallpaper, lock wallpaper, custom hero/logo)
     pollCompanionEvents();
 
+    // Detect live dock/undock transitions via ICommonStateGetter::GetOperationMode (cmd 5)
+    // because libnx's appletGetOperationMode() cache is stale in QLaunch (daemon owns appletMainLoop).
+    m_opModePollTimer += dt;
+    if (m_opModePollTimer >= 0.35f) {
+        m_opModePollTimer = 0.f;
+        const int curOpMode = chrysalis::display::queryLiveOperationMode();
+        if (curOpMode != m_lastOpMode) {
+            syncDockedPresentation(curOpMode);
+        }
+    }
+
     // Snapshot selection key BEFORE m_lib.update() may replace/free m_items & m_folders (prevents UAF!)
     std::string prevSelKey;
     bool hadGameSelected = false;
@@ -3152,8 +3452,9 @@ void ChrysalisApp::onUpdate(float dt) {
 
     if (m_heldDir == 0) {
         auto maintainFont = [](nxui::Font& f) {
+            const std::size_t trimBytes = (f.rasterScale() > 1.05f) ? (5120u * 1024u) : (2560u * 1024u);
             if (f.maintenanceRequested() || f.cacheEntryCount() > 148)
-                f.trimCache(128, 2560u * 1024u);
+                f.trimCache(128, trimBytes);
         };
         maintainFont(m_fonts.title);
         maintainFont(m_fonts.heading);
@@ -3166,9 +3467,11 @@ void ChrysalisApp::onUpdate(float dt) {
 
     m_pillRefreshTimer += dt;
     {
-        const bool dcNow = (m_discord.state() == DiscordService::State::Ready);
+        const DiscordService::State dcSt = m_discord.state();
+        const bool dcNow = (dcSt == DiscordService::State::Ready);
         const uint64_t dcVer = m_discord.version();
-        if (dcNow != m_cachedDcOnline || dcVer != m_cachedDcStoreVer) {
+        if (dcSt != m_cachedDcState || dcNow != m_cachedDcOnline || dcVer != m_cachedDcStoreVer) {
+            m_cachedDcState = dcSt;
             m_cachedDcOnline = dcNow;
             m_cachedDcStoreVer = dcVer;
             if (dcNow) {
@@ -3218,15 +3521,16 @@ void ChrysalisApp::onUpdate(float dt) {
     if (m_toastTimer > 0.f) m_toastTimer = std::max(0.f, m_toastTimer - dt);
     if (m_greetingTimer > 0.f) m_greetingTimer = std::max(0.f, m_greetingTimer - dt);
     if (m_discordAlertTimer > 0.f) m_discordAlertTimer = std::max(0.f, m_discordAlertTimer - dt);
+    if (m_discordPinShake > 0.f) m_discordPinShake = std::max(0.f, m_discordPinShake - dt);
     if (m_companionEventFlash > 0.f) m_companionEventFlash = std::max(0.f, m_companionEventFlash - dt);
     if (m_rStickZoomCooldown > 0.f) m_rStickZoomCooldown = std::max(0.f, m_rStickZoomCooldown - dt);
 
     // Exact reverse-Z-order input dispatch — Lock Screen ALWAYS sits on top!
     NavDirs nav = pollNavDirs(dt);
     const bool homeInteractive =
-        !m_lockScreenOpen && !m_confirmOpen && !m_kbdOpen && !m_ctrlTestOpen &&
+        !m_lockScreenOpen && !m_confirmOpen && !m_discordPinOpen && !m_kbdOpen && !m_ctrlTestOpen &&
         !m_powerMenuOpen && !m_accPickerOpen && !m_artPickerOpen && !m_heroCropOpen &&
-        !m_folderPickerOpen && m_overlay == OverlayScreen::None &&
+        !m_folderPickerOpen && !m_consolePickerOpen && m_overlay == OverlayScreen::None &&
         !m_musicOpen && !m_settingsOpen && !m_socialOpen &&
         !m_snapshotsVideoOpen && m_screen == ActiveScreen::Home;
     if (!homeInteractive) {
@@ -3240,6 +3544,8 @@ void ChrysalisApp::onUpdate(float dt) {
         handleLockScreenInput(dt);
     } else if (m_confirmOpen) {
         handleConfirmInput(nav, dt);
+    } else if (m_discordPinOpen) {
+        handleDiscordPinInput(nav, dt);
     } else if (m_kbdOpen) {
         handleKeyboardInput(nav, dt);
     } else if (m_ctrlTestOpen) {
@@ -3254,6 +3560,8 @@ void ChrysalisApp::onUpdate(float dt) {
         handleHeroCropInput(nav, dt);
     } else if (m_folderPickerOpen) {
         handleFolderPickerInput(nav);
+    } else if (m_consolePickerOpen) {
+        handleConsolePickerInput(nav);
     } else if (m_overlay != OverlayScreen::None) {
         switch (m_overlay) {
             case OverlayScreen::QuickDrawer:   handleQuickDrawerInput(nav, dt);   break;
@@ -3532,29 +3840,45 @@ void ChrysalisApp::onUpdate(float dt) {
     // Smoothly breathe dynamic accent color + 6 presets every frame!
     updateDynamicAccent(dt);
 
-    // Refresh stat pills & details RA cache AFTER input so Hero pills match the newly selected game on Frame 0!
+    // Refresh stat pills & details RA/TrophyNX cache AFTER input so Hero pills match the newly selected game on Frame 0!
     {
+        const std::string curAccHex = m_sys.activeAccountUidHex();
+        if (curAccHex != m_lastTrophyAccountHex) {
+            m_lastTrophyAccountHex = curAccHex;
+            m_trophy.refreshAsync(m_sys.activeAccountUid());
+        }
         const LibraryEntry* sel = selectedEntry();
         const std::string curKey = sel ? sel->key : std::string{};
         const uint64_t stRev = m_sys.statsRevision();
         const uint64_t raRev = m_ra.revision();
-        if (curKey != m_cachedPillKey || stRev != m_cachedStatsRev || raRev != m_cachedPillRaRev) {
+        const uint64_t trRev = m_trophy.revision();
+        if (curKey != m_cachedPillKey || stRev != m_cachedStatsRev ||
+            raRev != m_cachedPillRaRev || trRev != m_cachedPillTrophyRev) {
             m_cachedPillKey = curKey;
             m_cachedStatsRev = stRev;
             m_cachedPillRaRev = raRev;
+            m_cachedPillTrophyRev = trRev;
             m_pillRefreshTimer = 0.f;
-            m_cachedRaPoints = m_ra.totalPoints(); // H9: atomic read, zero mutex/vector copy!
+            m_cachedRaPoints = m_ra.totalPoints() + m_trophy.totalPoints(); // Atomic reads, zero locks!
             m_cachedSelRaMatched = false;
             m_cachedSelRaUnlocked = 0;
             m_cachedSelRaTotal = 0;
             m_cachedSelPlaySec = 0;
             m_cachedSelLaunches = 0;
             if (sel && sel->kind != EntryKind::Folder) {
-                bool matched = false;
-                auto prog = m_ra.getProgressForGame(sel->title, sel->platform, matched, sel->ticoSystem);
-                m_cachedSelRaMatched = matched && prog.numTotal > 0;
-                m_cachedSelRaUnlocked = prog.numUnlocked;
-                m_cachedSelRaTotal = prog.numTotal;
+                if (entryUsesTrophyNx(*sel)) {
+                    bool found = false;
+                    auto tprog = m_trophy.getForTitle(sel->titleId, found);
+                    m_cachedSelRaMatched = found && tprog.numTotal > 0;
+                    m_cachedSelRaUnlocked = tprog.numUnlocked;
+                    m_cachedSelRaTotal = tprog.numTotal;
+                } else {
+                    bool matched = false;
+                    auto prog = m_ra.getProgressForGame(sel->title, sel->platform, matched, sel->ticoSystem);
+                    m_cachedSelRaMatched = matched && prog.numTotal > 0;
+                    m_cachedSelRaUnlocked = prog.numUnlocked;
+                    m_cachedSelRaTotal = prog.numTotal;
+                }
                 if (sel->titleId != 0) {
                     auto st = m_sys.getGameActivity(sel->titleId);
                     m_cachedSelPlaySec = st.totalPlaySec;
@@ -3570,7 +3894,9 @@ void ChrysalisApp::onUpdate(float dt) {
     }
 
     if (m_screen == ActiveScreen::GameDetails) {
-        refreshDetailsRaCache(selectedEntry());
+        const LibraryEntry* sel = selectedEntry();
+        refreshDetailsRaCache(sel);
+        refreshDetailsTrophyCache(sel);
     }
 }
 
@@ -4033,6 +4359,10 @@ void ChrysalisApp::handleHomeInput(const NavDirs& nav, float dt) {
                     } else if (!m_daemon.suspendedIsHomebrew()) {
                         sus = m_lib.findByTitleId(m_daemon.suspendedAppId());
                     }
+                    if (sus && m_cfg.isLocked(sus->key) && m_activeFolder != "locked") {
+                        openDiscordPinModal(DiscordPinMode::VaultUnlock);
+                        return;
+                    }
                     if (sus) {
                         launchSelectedEntry(*sus);
                         return;
@@ -4438,6 +4768,20 @@ void ChrysalisApp::handleDetailsInput(const NavDirs& nav, float dt) {
                     return;
                 }
             }
+        } else if (m_detailsTab == DetailsTab::Achievements && sel && entryUsesTrophyNx(*sel)) {
+            if (m_trophyLaunchBtnRect.width > 1.f && m_trophyLaunchBtnRect.contains(tx, ty)) {
+                launchTrophyNxApp();
+                return;
+            }
+            if (m_trophyGlobalBtnRect.width > 1.f && m_trophyGlobalBtnRect.contains(tx, ty) &&
+                m_cachedGlobalTrophyCount > 0) {
+                m_detailsGlobalTrophy = !m_detailsGlobalTrophy;
+                m_achFocusIdx = 0;
+                m_achScrollRow = 0;
+                refreshDetailsTrophyCache(sel);
+                m_audio.play(SoundId::Tab);
+                return;
+            }
         }
     }
 
@@ -4468,6 +4812,49 @@ void ChrysalisApp::handleDetailsInput(const NavDirs& nav, float dt) {
             launchSelectedEntry(*sel);
         }
     } else if (m_detailsTab == DetailsTab::Achievements) {
+        if (sel && entryUsesTrophyNx(*sel)) {
+            if (in.isDown(nxui::Button::A) && m_trophy.hasNro()) {
+                launchTrophyNxApp();
+                return;
+            }
+            if (in.isDown(nxui::Button::X) && m_cachedGlobalTrophyCount > 0) {
+                m_detailsGlobalTrophy = !m_detailsGlobalTrophy;
+                m_achFocusIdx = 0;
+                m_achScrollRow = 0;
+                refreshDetailsTrophyCache(sel);
+                m_audio.play(SoundId::Tab);
+                return;
+            }
+            if (m_detailsGlobalTrophy && m_cachedGlobalTrophyCount > 1) {
+                if (in.isDown(nxui::Button::ZL)) {
+                    m_globalTrophyGameIdx = (m_globalTrophyGameIdx + m_cachedGlobalTrophyCount - 1) % m_cachedGlobalTrophyCount;
+                    m_achFocusIdx = 0;
+                    m_achScrollRow = 0;
+                    refreshDetailsTrophyCache(sel);
+                    m_audio.play(SoundId::Move);
+                    return;
+                }
+                if (in.isDown(nxui::Button::ZR)) {
+                    m_globalTrophyGameIdx = (m_globalTrophyGameIdx + 1) % m_cachedGlobalTrophyCount;
+                    m_achFocusIdx = 0;
+                    m_achScrollRow = 0;
+                    refreshDetailsTrophyCache(sel);
+                    m_audio.play(SoundId::Move);
+                    return;
+                }
+            }
+            const TrophyGameProgress& tp = m_detailsGlobalTrophy ? m_cachedGlobalTrophyProg : m_cachedDetailsTrophyProg;
+            const int n = static_cast<int>(tp.trophies.size());
+            if (n > 0) {
+                if (nav.left && m_achFocusIdx > 0) { --m_achFocusIdx; m_audio.play(SoundId::Move); }
+                else if (nav.right && m_achFocusIdx + 1 < n) { ++m_achFocusIdx; m_audio.play(SoundId::Move); }
+                else if (nav.up && m_achFocusIdx - 2 >= 0) { m_achFocusIdx -= 2; m_audio.play(SoundId::Move); }
+                else if (nav.down && m_achFocusIdx + 2 < n) { m_achFocusIdx += 2; m_audio.play(SoundId::Move); }
+                else if (nav.down && (m_achFocusIdx / 2) < ((n - 1) / 2)) { m_achFocusIdx = n - 1; m_audio.play(SoundId::Move); }
+            }
+            return;
+        }
+
         if (in.isDown(nxui::Button::X)) {
             m_detailsGlobalRa = !m_detailsGlobalRa;
             m_achFocusIdx = 0;
@@ -4893,6 +5280,9 @@ void ChrysalisApp::onRender(nxui::Renderer& ren) {
         default: break;
     }
 
+    if (m_consolePickerOpen) {
+        renderConsolePickerModal(ren);
+    }
     if (m_folderPickerOpen) {
         renderFolderPickerModal(ren);
     }
@@ -4913,6 +5303,9 @@ void ChrysalisApp::onRender(nxui::Renderer& ren) {
     }
     if (m_kbdOpen) {
         renderKeyboardOverlay(ren);
+    }
+    if (m_discordPinOpen) {
+        renderDiscordPinModal(ren);
     }
     if (m_confirmOpen) {
         renderConfirmModal(ren);
@@ -5313,8 +5706,10 @@ void ChrysalisApp::renderHeroShelfHome(nxui::Renderer& ren) {
                 }
             }
             if (px < 880.f) {
-                const bool isHb = (sel->kind == EntryKind::HomebrewNro);
-                const bool isRetro = (sel->kind == EntryKind::TicoRom);
+                const bool isRetro = !sel->ticoSystem.empty();
+                const bool isHb = !isRetro && (sel->hasConsoleOverride
+                                               ? (sel->platform == "Homebrew")
+                                               : (sel->kind == EntryKind::HomebrewNro));
                 const std::string& ptag = !sel->ticoSystem.empty() ? sel->ticoSystem : sel->platform;
                 draw::drawPlatformStatPill(ren, px, py, ph, pal.badgePlatform,
                                            ptag, isHb, isRetro, sel->platform, m_fonts);
@@ -5626,7 +6021,10 @@ void ChrysalisApp::renderFullGridHome(nxui::Renderer& ren) {
                 } else if (!m_daemon.suspendedIsHomebrew()) {
                     jumpEnt = m_lib.findByTitleId(m_daemon.suspendedAppId());
                 }
-                jumpTitle = jumpEnt ? LibraryManager::displayTitle(*jumpEnt, m_cfg) : suspendedDisplayName();
+                const bool susLockedHidden = (jumpEnt && m_cfg.isLocked(jumpEnt->key) && m_activeFolder != "locked");
+                if (!susLockedHidden) {
+                    jumpTitle = jumpEnt ? LibraryManager::displayTitle(*jumpEnt, m_cfg) : suspendedDisplayName();
+                }
             } else {
                 for (auto* e : m_visible) {
                     if (e && e->kind != EntryKind::Folder) {
@@ -6421,8 +6819,10 @@ void ChrysalisApp::renderDeckStageHome(nxui::Renderer& ren) {
                 }
             }
             if (px + 185.f < rightGuardX) {
-                const bool isHb = (sel->kind == EntryKind::HomebrewNro);
-                const bool isRetro = (sel->kind == EntryKind::TicoRom);
+                const bool isRetro = !sel->ticoSystem.empty();
+                const bool isHb = !isRetro && (sel->hasConsoleOverride
+                                               ? (sel->platform == "Homebrew")
+                                               : (sel->kind == EntryKind::HomebrewNro));
                 const std::string& ptag = !sel->ticoSystem.empty() ? sel->ticoSystem : sel->platform;
                 draw::drawPlatformStatPill(ren, px, py, ph, pal.badgePlatform,
                                            ptag, isHb, isRetro, sel->platform, m_fonts);
@@ -6554,14 +6954,27 @@ void ChrysalisApp::renderGameDetails(nxui::Renderer& ren) {
             break;
     }
 
-    // Bottom Floating 4-Tab Switcher Pill using cached stats & RA progress (ZERO per-frame mutex/copy!)
+    // Bottom Floating 4-Tab Switcher Pill using cached stats & TrophyNX / RA progress (ZERO per-frame mutex/copy!)
     const auto& stats = cachedDetailsStatsForEntry(active);
-    const RaGameProgress& raProg = m_detailsGlobalRa ? m_cachedGlobalRaProg : m_cachedDetailsRaProg;
-    const bool raMatched = m_detailsGlobalRa ? (raProg.gameId > 0) : m_cachedDetailsRaMatched;
-
-    const std::string achText = (raMatched && raProg.numTotal > 0)
-        ? (std::to_string(raProg.numUnlocked) + "/" + std::to_string(raProg.numTotal))
-        : "None";
+    bool achHasData = false;
+    std::string achText = "None";
+    if (entryUsesTrophyNx(active)) {
+        const TrophyGameProgress& tp = m_detailsGlobalTrophy ? m_cachedGlobalTrophyProg : m_cachedDetailsTrophyProg;
+        const bool trFound = m_detailsGlobalTrophy ? (tp.numTotal > 0) : m_cachedDetailsTrophyFound;
+        achHasData = (trFound && tp.numTotal > 0);
+        if (achHasData) {
+            achText = std::to_string(tp.numUnlocked) + "/" + std::to_string(tp.numTotal);
+        } else {
+            achText = "TrophyNX";
+        }
+    } else {
+        const RaGameProgress& raProg = m_detailsGlobalRa ? m_cachedGlobalRaProg : m_cachedDetailsRaProg;
+        const bool raMatched = m_detailsGlobalRa ? (raProg.gameId > 0) : m_cachedDetailsRaMatched;
+        achHasData = (raMatched && raProg.numTotal > 0);
+        achText = achHasData
+            ? (std::to_string(raProg.numUnlocked) + "/" + std::to_string(raProg.numTotal))
+            : "None";
+    }
     const std::string timeText = SystemInfo::formatDuration(stats.totalPlaySec);
 
     const float infoW = (m_detailsTab == DetailsTab::Info) ? 106.f : 44.f;
@@ -6605,7 +7018,7 @@ void ChrysalisApp::renderGameDetails(nxui::Renderer& ren) {
     } else {
         draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy,
                                 m_detailsTabRects[2].center(),
-                                raMatched ? pal.badgeTrophy.withAlpha(0.85f) : pal.textMuted, 22.f);
+                                achHasData ? pal.badgeTrophy.withAlpha(0.85f) : pal.textMuted, 22.f);
     }
     tx += achW + 8.f;
 
@@ -6657,7 +7070,8 @@ void ChrysalisApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& a
     };
     float pillRight = infoCard.right() - 24.f;
     pillRight = drawMiniPill(pillRight, draw::icon::kSparkle, pal.badgeTrophy,
-                             ent.kind == EntryKind::TicoRom ? ent.platform : ("v" + ent.version));
+                             (ent.kind == EntryKind::TicoRom || ent.hasConsoleOverride)
+                                 ? ent.platform : ("v" + ent.version));
     if (ent.titleId != 0 || ent.kind == EntryKind::TicoRom)
         drawMiniPill(pillRight, draw::icon::kClock, pal.badgeSessions, SystemInfo::formatDuration(stats.totalPlaySec));
 
@@ -6707,7 +7121,8 @@ void ChrysalisApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& a
         } else {
             desc += "Playtime and daily sessions are tracked automatically when launched in Full-RAM.\n\n";
         }
-        desc += "Launches through Tico's native " + ent.ticoSystem + " emulator core. Switch tabs with [L]/[R] for Achievements, Activity Log & Manage.";
+        const std::string& coreSys = !ent.origTicoSystem.empty() ? ent.origTicoSystem : ent.ticoSystem;
+        desc += "Launches through Tico's native " + coreSys + " emulator core. Switch tabs with [L]/[R] for Achievements, Activity Log & Manage.";
     } else if (ent.kind == EntryKind::HomebrewNro) {
         desc = "Homebrew application at " + ent.nroPath;
         if (m_cachedSoftInfo.valid && m_cachedSoftInfoKey == ent.key) {
@@ -6789,6 +7204,11 @@ void ChrysalisApp::renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& a
 }
 
 void ChrysalisApp::renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+    if (entryUsesTrophyNx(ent)) {
+        renderDetailsTrophyNxTab(ren, area, ent);
+        return;
+    }
+
     const auto& pal = m_theme.palette();
 
     draw::drawShadow(ren, area, pal.cardRadius, 0.22f);
@@ -6930,6 +7350,293 @@ void ChrysalisApp::renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui:
                 ren.drawRoundedRectOutline(inner, pal.badgeTrophy, 10.f, 2.2f);
             }
         }
+    }
+}
+
+void ChrysalisApp::renderDetailsTrophyNxTab(nxui::Renderer& ren, const nxui::Rect& area, const LibraryEntry& ent) {
+    const auto& pal = m_theme.palette();
+    m_trophyLaunchBtnRect = {};
+    m_trophyGlobalBtnRect = {};
+
+    draw::drawShadow(ren, area, pal.cardRadius, 0.22f);
+    ren.drawRoundedRect(area, pal.cardBg, pal.cardRadius);
+    ren.drawRoundedRectOutline(area, pal.surfacePillBorder, pal.cardRadius, 1.f);
+
+    auto tierColor = [&](TrophyTier tier) -> nxui::Color {
+        switch (tier) {
+            case TrophyTier::Platinum: return nxui::Color(0x63D7FFFFu);
+            case TrophyTier::Gold:     return nxui::Color(0xF5B942FFu);
+            case TrophyTier::Silver:   return nxui::Color(0xC2D0E0FFu);
+            case TrophyTier::Bronze:   return nxui::Color(0xD48A55FFu);
+        }
+        return pal.badgeTrophy;
+    };
+
+    const bool installed = m_trophy.isInstalled();
+    const bool hasNro = m_trophy.hasNro();
+    const TrophyGameProgress& tp = m_detailsGlobalTrophy ? m_cachedGlobalTrophyProg : m_cachedDetailsTrophyProg;
+    const bool matched = m_detailsGlobalTrophy ? (tp.numTotal > 0) : (m_cachedDetailsTrophyFound && tp.numTotal > 0);
+
+    // Top-right action chips ([X] All Switch / This Game, [A] Open TrophyNX)
+    float rightX = area.right() - 24.f;
+    if (installed && m_cachedGlobalTrophyCount > 0) {
+        const std::string gLbl = m_detailsGlobalTrophy ? "X  This Game" : "X  All Switch";
+        const nxui::Vec2 gsz = m_fonts.small.measure(gLbl);
+        const float gw = gsz.x + 26.f;
+        m_trophyGlobalBtnRect = {rightX - gw, area.y + 22.f, gw, 30.f};
+        ren.drawRoundedRect(m_trophyGlobalBtnRect, pal.cardSubtle, 15.f);
+        ren.drawRoundedRectOutline(m_trophyGlobalBtnRect, pal.cardDivider, 15.f, 1.f);
+        ren.drawText(gLbl, {m_trophyGlobalBtnRect.x + 13.f, m_trophyGlobalBtnRect.y + 6.f},
+                     &m_fonts.small, pal.textSecondary);
+        rightX = m_trophyGlobalBtnRect.x - 10.f;
+    }
+    if (installed && hasNro && matched) {
+        const char* oLbl = "A  TrophyNX";
+        const nxui::Vec2 osz = m_fonts.small.measure(oLbl);
+        const float ow = osz.x + 26.f;
+        m_trophyLaunchBtnRect = {rightX - ow, area.y + 22.f, ow, 30.f};
+        ren.drawRoundedRect(m_trophyLaunchBtnRect, pal.accentMint.withAlpha(pal.isDark ? 0.24f : 0.16f), 15.f);
+        ren.drawRoundedRectOutline(m_trophyLaunchBtnRect, pal.accentMint.withAlpha(0.75f), 15.f, 1.1f);
+        ren.drawText(oLbl, {m_trophyLaunchBtnRect.x + 13.f, m_trophyLaunchBtnRect.y + 6.f},
+                     &m_fonts.small, pal.isDark ? nxui::Color::white() : pal.accentMint.darker(0.65f));
+        rightX = m_trophyLaunchBtnRect.x - 10.f;
+    }
+
+    const float maxTitleW = std::max(180.f, rightX - (area.x + 28.f));
+    std::string header = "TrophyNX";
+    if (m_detailsGlobalTrophy) {
+        header = tp.name.empty() ? "TrophyNX  •  All Switch Games" : tp.name;
+    }
+    ren.drawText(draw::ellipsize(header, m_fonts.title, maxTitleW),
+                 {area.x + 28.f, area.y + 18.f}, &m_fonts.title, pal.accentMint);
+
+    // ── Empty State 1: TrophyNX not installed on SD ──────────────────────────
+    if (!installed) {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy,
+                                {area.center().x, area.center().y - 70.f}, pal.textMuted, 56.f);
+        const char* h = "TrophyNX Not Installed";
+        const nxui::Vec2 hsz = m_fonts.heading.measure(h);
+        ren.drawText(h, {area.center().x - hsz.x * 0.5f, area.center().y - 22.f},
+                     &m_fonts.heading, pal.textPrimary);
+
+        const std::string sub1 = draw::ellipsize(
+            "Switch achievements are powered by TrophyNX (github.com/Imp3r1us/TrophyNX).",
+            m_fonts.body, area.width - 72.f);
+        const nxui::Vec2 s1 = m_fonts.body.measure(sub1);
+        ren.drawText(sub1, {area.center().x - s1.x * 0.5f, area.center().y + 14.f},
+                     &m_fonts.body, pal.textSecondary);
+
+        const std::string sub2 = draw::ellipsize(
+            "Once TrophyNX is installed on your SD card, your Switch trophies will show here automatically.",
+            m_fonts.small, area.width - 72.f);
+        const nxui::Vec2 s2 = m_fonts.small.measure(sub2);
+        ren.drawText(sub2, {area.center().x - s2.x * 0.5f, area.center().y + 44.f},
+                     &m_fonts.small, pal.textMuted);
+
+        const nxui::Rect raNote{area.center().x - 244.f, area.center().y + 84.f, 488.f, 34.f};
+        ren.drawRoundedRect(raNote, pal.cardSubtle, 17.f);
+        ren.drawRoundedRectOutline(raNote, pal.cardDivider, 17.f, 1.f);
+        const char* raTxt = "Retro ROMs use RetroAchievements  •  Link your RA key in Settings";
+        const nxui::Vec2 rsz = m_fonts.micro.measure(raTxt);
+        ren.drawText(raTxt, {raNote.center().x - rsz.x * 0.5f, raNote.center().y - rsz.y * 0.5f - 0.5f},
+                     &m_fonts.micro, pal.accentMint);
+        return;
+    }
+
+    // ── Empty State 2: TrophyNX installed, no scan snapshot for this game yet ─
+    if (!matched) {
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy,
+                                {area.center().x, area.center().y - 68.f}, pal.badgeTrophy.withAlpha(0.75f), 54.f);
+        const char* h = "No TrophyNX Data for This Game Yet";
+        const nxui::Vec2 hsz = m_fonts.heading.measure(h);
+        ren.drawText(h, {area.center().x - hsz.x * 0.5f, area.center().y - 20.f},
+                     &m_fonts.heading, pal.textPrimary);
+
+        const std::string sub = draw::ellipsize(
+            "Open TrophyNX once to scan " + LibraryManager::displayTitle(ent, m_cfg) +
+            " — unlocked trophies and live progress will appear here automatically.",
+            m_fonts.body, area.width - 72.f);
+        const nxui::Vec2 ssz = m_fonts.body.measure(sub);
+        ren.drawText(sub, {area.center().x - ssz.x * 0.5f, area.center().y + 16.f},
+                     &m_fonts.body, pal.textSecondary);
+
+        if (hasNro) {
+            const nxui::Rect btn{area.center().x - 122.f, area.center().y + 62.f, 244.f, 40.f};
+            m_trophyLaunchBtnRect = btn;
+            draw::drawShadow(ren, btn, 20.f, 0.22f);
+            ren.drawRoundedRect(btn, pal.accentMint, 20.f);
+            const char* bl = "A  Open TrophyNX";
+            const nxui::Vec2 bsz = m_fonts.body.measure(bl);
+            ren.drawText(bl, {btn.center().x - bsz.x * 0.5f, btn.center().y - bsz.y * 0.5f - 0.5f},
+                         &m_fonts.body, nxui::Color::white());
+        }
+        if (m_cachedGlobalTrophyCount > 0) {
+            const std::string gHint = "Press [X] to browse your " + std::to_string(m_cachedGlobalTrophyCount) +
+                                      " TrophyNX Switch games";
+            const nxui::Vec2 gsz = m_fonts.small.measure(gHint);
+            ren.drawText(gHint, {area.center().x - gsz.x * 0.5f, area.center().y + 116.f},
+                         &m_fonts.small, pal.accentMint);
+        }
+        return;
+    }
+
+    // ── Summary Subtitle + Thin Completion Progress Bar ──────────────────────
+    const int pct = (tp.numTotal > 0) ? ((tp.numUnlocked * 100) / tp.numTotal) : 0;
+    std::string subLine = std::to_string(tp.numUnlocked) + " / " + std::to_string(tp.numTotal) +
+                          " Trophies (" + std::to_string(pct) + "%)   •   " +
+                          std::to_string(tp.pointsEarned) + " / " + std::to_string(tp.pointsTotal) + " pts";
+    if (m_detailsGlobalTrophy && m_cachedGlobalTrophyCount > 1) {
+        subLine += "   •   Game " + std::to_string(m_globalTrophyGameIdx + 1) + "/" +
+                   std::to_string(m_cachedGlobalTrophyCount) + "  (ZL / ZR)";
+    }
+    ren.drawText(draw::ellipsize(subLine, m_fonts.small, area.width - 56.f),
+                 {area.x + 28.f, area.y + 56.f}, &m_fonts.small, pal.textSecondary);
+
+    const nxui::Rect barBg{area.x + 28.f, area.y + 80.f, area.width - 56.f, 6.f};
+    ren.drawRoundedRect(barBg, pal.cardDivider, 3.f);
+    if (tp.numTotal > 0 && tp.numUnlocked > 0) {
+        const float frac = std::clamp(static_cast<float>(tp.numUnlocked) / static_cast<float>(tp.numTotal), 0.f, 1.f);
+        const nxui::Color barCol = tp.hasPlatinum ? tierColor(TrophyTier::Platinum) : pal.badgeTrophy;
+        ren.drawRoundedRect({barBg.x, barBg.y, std::max(8.f, barBg.width * frac), barBg.height}, barCol, 3.f);
+    }
+
+    // ── Focused Trophy Detail Card ───────────────────────────────────────────
+    const int n = static_cast<int>(tp.trophies.size());
+    m_achFocusIdx = std::clamp(m_achFocusIdx, 0, n - 1);
+    const auto& foc = tp.trophies[static_cast<size_t>(m_achFocusIdx)];
+    const nxui::Color focCol = tierColor(foc.tier);
+
+    const nxui::Rect focusCard{area.x + 28.f, area.y + 96.f, area.width - 56.f, 88.f};
+    draw::drawShadow(ren, focusCard, 18.f, 0.14f);
+    ren.drawRoundedRect(focusCard, pal.isDark ? pal.cardSubtle : nxui::Color(0xF6F8FBFFu), 18.f);
+    ren.drawRoundedRectOutline(focusCard, foc.unlocked ? focCol : pal.accentMint, 18.f, 2.0f);
+
+    const nxui::Rect fBadge{focusCard.x + 13.f, focusCard.y + 13.f, 62.f, 62.f};
+    ren.drawRoundedRect(fBadge, foc.unlocked ? focCol.withAlpha(0.24f) : pal.cardBg, 14.f);
+    ren.drawRoundedRectOutline(fBadge, foc.unlocked ? focCol : pal.cardDivider, 14.f, foc.unlocked ? 2.0f : 1.1f);
+    draw::drawGlyphCentered(ren, m_fonts.icons,
+                            (foc.hidden && !foc.unlocked) ? draw::icon::kLock : draw::icon::kTrophy,
+                            fBadge.center(), foc.unlocked ? focCol : pal.textMuted, 28.f);
+
+    const std::string tierPts = std::string(TrophyNxService::tierLabel(foc.tier)) +
+                                "  •  " + std::to_string(foc.points) + " pts";
+    const nxui::Vec2 tpsz = m_fonts.micro.measure(tierPts);
+    const float tpW = std::max(108.f, tpsz.x + 24.f);
+    const nxui::Rect tpRect{focusCard.right() - tpW - 14.f, focusCard.y + 14.f, tpW, 26.f};
+    ren.drawRoundedRect(tpRect, focCol.withAlpha(foc.unlocked ? 0.28f : 0.14f), 13.f);
+    ren.drawRoundedRectOutline(tpRect, focCol.withAlpha(foc.unlocked ? 0.85f : 0.45f), 13.f, 1.f);
+    ren.drawText(tierPts, {tpRect.center().x - tpsz.x * 0.5f, tpRect.center().y - tpsz.y * 0.5f - 0.5f},
+                 &m_fonts.micro, foc.unlocked ? (pal.isDark ? nxui::Color::white() : focCol.darker(0.55f)) : pal.textSecondary);
+
+    const float textX = fBadge.right() + 14.f;
+    const float maxFocusTextW = std::max(160.f, tpRect.x - textX - 12.f);
+    ren.drawText(draw::ellipsize(foc.name, m_fonts.heading, maxFocusTextW),
+                 {textX, focusCard.y + 11.f}, &m_fonts.heading, pal.textPrimary);
+    ren.drawText(draw::ellipsize(TrophyNxService::visibleDesc(foc), m_fonts.small, focusCard.width - 104.f),
+                 {textX, focusCard.y + 39.f}, &m_fonts.small, pal.textSecondary);
+
+    if (foc.unlocked) {
+        const std::string uDate = TrophyNxService::formatUnlockDate(foc.unlockTime);
+        const std::string uTxt = uDate.empty() ? "Unlocked" : ("Unlocked  •  " + uDate);
+        ren.drawText(uTxt, {textX, focusCard.y + 62.f}, &m_fonts.micro, pal.accentMint);
+    } else if (foc.showProgress && !foc.hidden && foc.target > 0.0) {
+        const float ratio = static_cast<float>(TrophyNxService::progressRatio(foc));
+        const nxui::Rect pbg{textX, focusCard.y + 67.f, 160.f, 7.f};
+        ren.drawRoundedRect(pbg, pal.cardDivider, 3.5f);
+        if (ratio > 0.005f) {
+            ren.drawRoundedRect({pbg.x, pbg.y, std::max(7.f, pbg.width * ratio), pbg.height}, pal.accentMint, 3.5f);
+        }
+        ren.drawText(TrophyNxService::formatProgress(foc), {pbg.right() + 10.f, focusCard.y + 62.f},
+                     &m_fonts.micro, pal.textSecondary);
+    } else {
+        ren.drawText(foc.hidden ? "Hidden Trophy" : "Locked", {textX, focusCard.y + 62.f},
+                     &m_fonts.micro, pal.textMuted);
+    }
+
+    // ── Scrollable 2-Column × 4-Row Trophy Card Grid ─────────────────────────
+    constexpr int kCols = 2;
+    constexpr int kVisRows = 4;
+    const int totalRows = (n + kCols - 1) / kCols;
+    const int focusRow = m_achFocusIdx / kCols;
+    if (focusRow < m_achScrollRow) m_achScrollRow = focusRow;
+    if (focusRow >= m_achScrollRow + kVisRows) m_achScrollRow = focusRow - kVisRows + 1;
+    m_achScrollRow = std::clamp(m_achScrollRow, 0, std::max(0, totalRows - kVisRows));
+
+    const bool hasScroll = (totalRows > kVisRows);
+    const float gridX = area.x + 28.f;
+    const float gridY = focusCard.bottom() + 14.f;
+    const float gridW = area.width - 56.f - (hasScroll ? 12.f : 0.f);
+    constexpr float colGap = 14.f;
+    constexpr float rowGap = 10.f;
+    constexpr float cardH = 68.f;
+    const float colW = (gridW - colGap) * 0.5f;
+
+    for (int r = 0; r < kVisRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            const int idx = (m_achScrollRow + r) * kCols + c;
+            if (idx >= n) break;
+            const auto& item = tp.trophies[static_cast<size_t>(idx)];
+            const nxui::Rect cr{gridX + c * (colW + colGap), gridY + r * (cardH + rowGap), colW, cardH};
+            const bool isFoc = (idx == m_achFocusIdx);
+            const nxui::Color tc = tierColor(item.tier);
+
+            if (isFoc) draw::drawMintGlowRing(ren, cr, 14.f, m_time, pal);
+            ren.drawRoundedRect(cr, isFoc ? pal.accentMint.withAlpha(pal.isDark ? 0.20f : 0.12f)
+                                          : (item.unlocked ? pal.cardSubtle : pal.cardSubtle.withAlpha(0.55f)), 14.f);
+            ren.drawRoundedRectOutline(cr, isFoc ? pal.accentMint
+                                                 : (item.unlocked ? tc.withAlpha(0.65f) : pal.cardDivider),
+                                       14.f, isFoc ? 1.8f : 1.f);
+
+            // Circular tier medal
+            const nxui::Vec2 mc{cr.x + 28.f, cr.center().y};
+            ren.drawCircle(mc, 18.f, item.unlocked ? tc.withAlpha(0.24f) : pal.cardBg);
+            draw::drawGlyphCentered(ren, m_fonts.icons,
+                                    (item.hidden && !item.unlocked) ? draw::icon::kLock : draw::icon::kTrophy,
+                                    mc, item.unlocked ? tc : pal.textMuted.withAlpha(0.65f), 20.f);
+
+            // Right points label
+            const std::string ptsStr = std::to_string(item.points) + "p";
+            const nxui::Vec2 psz = m_fonts.micro.measure(ptsStr);
+            ren.drawText(ptsStr, {cr.right() - psz.x - 12.f, cr.y + 13.f},
+                         &m_fonts.micro, item.unlocked ? tc : pal.textMuted);
+
+            const float cx = cr.x + 54.f;
+            const float maxNameW = std::max(80.f, (cr.right() - psz.x - 20.f) - cx);
+            ren.drawText(draw::ellipsize(item.name, m_fonts.small, maxNameW),
+                         {cx, cr.y + 11.f}, &m_fonts.small,
+                         item.unlocked ? pal.textPrimary : pal.textSecondary);
+
+            // Bottom row: unlock date OR live progress bar OR short desc
+            if (item.unlocked) {
+                const std::string uDate = TrophyNxService::formatUnlockDate(item.unlockTime);
+                ren.drawText(uDate.empty() ? "Unlocked" : ("Unlocked  •  " + uDate),
+                             {cx, cr.y + 39.f}, &m_fonts.micro, pal.accentMint);
+            } else if (item.showProgress && !item.hidden && item.target > 0.0) {
+                const float ratio = static_cast<float>(TrophyNxService::progressRatio(item));
+                const nxui::Rect mbg{cx, cr.y + 44.f, 118.f, 6.f};
+                ren.drawRoundedRect(mbg, pal.cardDivider, 3.f);
+                if (ratio > 0.005f) {
+                    ren.drawRoundedRect({mbg.x, mbg.y, std::max(6.f, mbg.width * ratio), mbg.height},
+                                        pal.accentMint, 3.f);
+                }
+                ren.drawText(draw::ellipsize(TrophyNxService::formatProgress(item), m_fonts.micro,
+                                             cr.right() - mbg.right() - 18.f),
+                             {mbg.right() + 8.f, cr.y + 39.f}, &m_fonts.micro, pal.textSecondary);
+            } else {
+                ren.drawText(draw::ellipsize(TrophyNxService::visibleDesc(item), m_fonts.micro, cr.width - 68.f),
+                             {cx, cr.y + 39.f}, &m_fonts.micro, pal.textMuted);
+            }
+        }
+    }
+
+    if (hasScroll) {
+        const float trackH = kVisRows * cardH + (kVisRows - 1) * rowGap;
+        const nxui::Rect track{area.right() - 22.f, gridY, 4.f, trackH};
+        ren.drawRoundedRect(track, pal.cardDivider, 2.f);
+        const float thumbH = std::max(28.f, trackH * (static_cast<float>(kVisRows) / static_cast<float>(totalRows)));
+        const float maxOff = static_cast<float>(std::max(1, totalRows - kVisRows));
+        const float thumbY = track.y + (trackH - thumbH) * (static_cast<float>(m_achScrollRow) / maxOff);
+        ren.drawRoundedRect({track.x, thumbY, track.width, thumbH}, pal.accentMint, 2.f);
     }
 }
 
@@ -7945,7 +8652,7 @@ void ChrysalisApp::handleQuickActionsInput(const NavDirs& nav) {
         return;
     }
 
-    constexpr int kCount = 8;
+    constexpr int kCount = 10;
     if (nav.up)   { m_quickActCursor = (m_quickActCursor + kCount - 1) % kCount; m_audio.play(SoundId::Move); return; }
     if (nav.down) { m_quickActCursor = (m_quickActCursor + 1) % kCount;          m_audio.play(SoundId::Move); return; }
 
@@ -7981,7 +8688,7 @@ void ChrysalisApp::handleQuickActionsInput(const NavDirs& nav) {
             cycleStatus(delta);
             return;
         }
-        if (m_quickActCursor == 7) {
+        if (m_quickActCursor == 9) {
             cycleSortDelta(delta);
             return;
         }
@@ -8037,11 +8744,19 @@ void ChrysalisApp::handleQuickActionsInput(const NavDirs& nav) {
                 }
                 break;
             }
-            case 5: // Add to Folder
+            case 5: // Change Console / Platform (auto-creates console folder!)
+                closeQuickActions(true);
+                openConsolePickerForEntry(ent->key, dispTitle);
+                break;
+            case 6: // Add to Folder
                 closeQuickActions(true);
                 openFolderPickerForEntry(ent->key, dispTitle);
                 break;
-            case 6: { // Game Details
+            case 7: // Lock / Unlock Game (Vault PIN)
+                closeQuickActions(true);
+                requestToggleLockForEntry(ent->key, dispTitle);
+                break;
+            case 8: { // Game Details
                 const std::string targetKey = ent->key;
                 closeQuickActions(true);
                 bool found = false;
@@ -8062,7 +8777,7 @@ void ChrysalisApp::handleQuickActionsInput(const NavDirs& nav) {
                 }
                 break;
             }
-            case 7: // Sort Mode
+            case 9: // Sort Mode
                 cycleSortDelta(1);
                 break;
             default: break;
@@ -8100,8 +8815,8 @@ void ChrysalisApp::renderQuickActionsPopover(nxui::Renderer& ren) {
 
     ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.36f * anim));
 
-    constexpr float kCardW = 344.f;
-    constexpr float kCardH = 382.f;
+    constexpr float kCardW = 348.f;
+    constexpr float kCardH = 432.f;
 
     // Position cleanly beside the focused tile (right side if room, else left side, clamped on-screen!)
     float cx = m_quickActAnchorRect.right() + 16.f;
@@ -8139,6 +8854,7 @@ void ChrysalisApp::renderQuickActionsPopover(nxui::Renderer& ren) {
 
     const bool sus = isEntrySuspended(*ent);
     const bool fav = (ent->titleId != 0 && m_cfg.isFavorite(ent->titleId));
+    const bool locked = m_cfg.isLocked(ent->key);
     const uint8_t st = m_cfg.getGameStatus(ent->key);
     static constexpr const char* kSortShort[5] = {
         "Last Played", "A – Z", "Most Played", "Favorites", "Custom"
@@ -8146,21 +8862,23 @@ void ChrysalisApp::renderQuickActionsPopover(nxui::Renderer& ren) {
     const int sortIdx = std::clamp(static_cast<int>(m_cfg.sortMode), 0, 4);
 
     struct QaRow { const char* lbl; std::string right; uint32_t glyph; nxui::Color col; };
-    const QaRow rows[8] = {
+    const QaRow rows[10] = {
         {sus ? "Resume Software" : "Launch Software", "A", draw::icon::kPlay, pal.accentMint},
         {fav ? "Favorited" : "Add to Favorites", fav ? "ON" : "OFF", draw::icon::kFavorite,
          fav ? nxui::Color(0xFF5A7EFFu) : pal.textSecondary},
         {"Status", std::string("< ") + Config::gameStatusLabel(st) + " >", draw::icon::kBookmark, pal.badgeTime},
         {"Artwork Studio", "Hero / Logo / Cover", draw::icon::kHeroView, pal.badgeTrophy},
         {"Move Icon", "Reorder", draw::icon::kMove, pal.textSecondary},
+        {"Change Console", draw::ellipsize(ent->platform, m_fonts.micro, 128.f), draw::icon::kRetro, pal.badgePlatform},
         {"Add to Folder", "Organize", draw::icon::kMoveFolder, pal.badgePlatform},
+        {locked ? "Unlock Game" : "Lock Game (PIN)", locked ? "Restore" : "Vault", draw::icon::kLock, nxui::Color(0xF5B041FFu)},
         {"Game Details", "Info / Manage", draw::icon::kInfo, pal.badgeSessions},
         {"Sort Mode", std::string("< ") + kSortShort[sortIdx] + " >", draw::icon::kSort, pal.textSecondary},
     };
 
     float ry = card.y + 62.f;
-    constexpr float rowH = 38.f;
-    for (int i = 0; i < 8; ++i) {
+    constexpr float rowH = 36.f;
+    for (int i = 0; i < 10; ++i) {
         const nxui::Rect rr{card.x + 12.f, ry, card.width - 24.f, rowH - 4.f};
         m_quickActRowRects[i] = rr;
         const bool foc = (i == m_quickActCursor);

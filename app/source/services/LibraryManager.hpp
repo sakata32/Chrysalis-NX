@@ -52,6 +52,9 @@ struct LibraryEntry {
     std::string nroPath;       // Homebrew .nro OR Tico module .nro
     std::string romPath;       // For TicoRom
     std::string ticoSystem;    // Lowercase slug e.g. "nds", "3ds", "gba", "psp"
+    std::string origPlatform;  // Auto-detected platform before any user console override
+    std::string origTicoSystem;// Auto-detected ticoSystem before any user console override
+    bool hasConsoleOverride = false;
     bool hasForwarder = false; // True when a .nro is already represented by a Switch forwarder
 
     // Pre-existing local artwork paths (SwitchU steamgriddb cache / Tico assets / custom art)
@@ -106,6 +109,15 @@ struct SoftwareMoveStatus {
     std::string message;
 };
 
+struct ConsoleOption {
+    const char* slug;      // Canonical slug ("switch", "homebrew", "nds", "3ds", "gba", "gc", "ps2", ...)
+    const char* name;      // Display name ("Nintendo Switch", "Nintendo DS", ...)
+    const char* badgeTag;  // Platform badge tag for PlatformBadgeAtlas lookup
+    uint32_t colorTop;
+    uint32_t colorBot;
+    bool isRetro;
+};
+
 class LibraryManager {
 public:
     ~LibraryManager() { shutdown(); }
@@ -126,7 +138,11 @@ public:
                                          const std::unordered_map<std::string, uint64_t>* ticoPlaySecByKey = nullptr);
     static void applyLastPlayedOrder(std::vector<LibraryEntry*>& games, const Config& cfg);
     std::string folderTitleForId(const std::string& folderId, const Config* cfg = nullptr) const;
+    bool hasFolderId(const std::string& folderId) const;
     bool isRetroEntry(const LibraryEntry& e) const;
+    void applyConsoleOverrides(const Config& cfg);
+    static const std::vector<ConsoleOption>& allConsoleOptions();
+    static const ConsoleOption* findConsoleOption(const std::string& slug);
     static std::string displayTitle(const LibraryEntry& e, const Config& cfg);
     static const std::string& lookupTitle(const LibraryEntry& e) {
         return !e.englishTitle.empty() ? e.englishTitle : e.title;
@@ -222,6 +238,7 @@ private:
     std::vector<std::unique_ptr<LibraryEntry>> m_folders;
     std::vector<std::unique_ptr<LibraryEntry>> m_customFolders;
     std::vector<std::unique_ptr<LibraryEntry>> m_items;
+    std::unordered_map<std::string, std::string> m_consoleOverrides;
     std::unordered_map<std::string, LibraryEntry*> m_byKey;
     std::unordered_map<uint64_t, LibraryEntry*> m_byTitleId;
 

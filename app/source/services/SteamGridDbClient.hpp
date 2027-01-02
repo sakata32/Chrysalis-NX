@@ -61,7 +61,7 @@ struct ArtRequest {
             e.key, e.titleId, e.title,
             e.customHeroPath, e.customLogoPath,
             e.englishTitle, e.platform, e.ticoSystem,
-            e.kind == EntryKind::HomebrewNro,
+            e.hasConsoleOverride ? (e.platform == "Homebrew") : (e.kind == EntryKind::HomebrewNro),
             e.customCoverPath
         };
     }

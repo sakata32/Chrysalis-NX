@@ -221,6 +221,10 @@ float drawPlatformStatPill(nxui::Renderer& ren, float x, float y, float height,
                            const std::string& platformTag, bool isHomebrew, bool isRetro,
                            const std::string& displayText, ChrysalisFonts& fonts);
 
+// Standalone crisp HD console logo fitted inside bounds (for Console Picker cards & previews)
+bool drawPlatformLogoContain(nxui::Renderer& ren, const nxui::Rect& bounds,
+                             const std::string& platformTag, bool isHomebrew, bool isRetro);
+
 // Completion status stat pill matching the exact height & styling of Time Played / Plays / Platform pills
 float measureGameStatusStatPill(uint8_t status, ChrysalisFonts& fonts);
 float drawGameStatusStatPill(nxui::Renderer& ren, float x, float y, float height,

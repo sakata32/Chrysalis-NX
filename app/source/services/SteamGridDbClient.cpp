@@ -1405,7 +1405,7 @@ void SteamGridDbClient::initialize(const std::string& apiKey, bool autoFetch) {
     loadOverrides();
     loadNegativeCache();
 
-    logDiag("[hero] init v2.3.1 autoFetch=%d zeroKey=%d heapMiB=%zu ramCap=%zu/%zuMiB nbCap=%zu certs=%d",
+    logDiag("[hero] init v2.4.0 autoFetch=%d zeroKey=%d heapMiB=%zu ramCap=%zu/%zuMiB nbCap=%zu certs=%d",
             autoFetch ? 1 : 0, m_zeroKeyFallback.load() ? 1 : 0,
             heapBytes / (1024u * 1024u),
             m_maxRamEntries, m_maxRamBytes / (1024u * 1024u),
@@ -4287,7 +4287,7 @@ SteamGridDbClient::HttpResult SteamGridDbClient::httpGetEx(
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 250L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 10L);
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.3.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.4.0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resOut.body);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerRetryAfterCb);
@@ -4404,7 +4404,7 @@ bool SteamGridDbClient::downloadBytes(const std::string& url, std::vector<uint8_
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 250L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 12L);
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.3.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.4.0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToVectorCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerRetryAfterCb);
@@ -6705,7 +6705,7 @@ bool SteamGridDbClient::candCurlDownload(void* curlHandle, const std::string& ur
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     if (headers) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.3.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.4.0");
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 4L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);

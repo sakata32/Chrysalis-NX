@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1952,6 +1953,387 @@ void ChrysalisApp::renderFolderPickerModal(nxui::Renderer& ren) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// 6B. CHANGE CONSOLE / PLATFORM PICKER MODAL (ALL 36 CONSOLES + AUTO FOLDER)
+// ═════════════════════════════════════════════════════════════════════════════
+
+void ChrysalisApp::openConsolePickerForEntry(const std::string& key, const std::string& title) {
+    if (key.empty() || !m_lib.findByKey(key)) return;
+    m_consolePickerOpen = true;
+    m_consolePickerKey = key;
+    m_consolePickerTitle = title;
+    m_consolePickerCursor = 0;
+    m_consolePickerScroll = 0;
+
+    std::string curSlug = m_cfg.getConsoleOverride(key);
+    for (char& ch : curSlug) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!curSlug.empty()) {
+        const auto& opts = LibraryManager::allConsoleOptions();
+        for (size_t i = 0; i < opts.size(); ++i) {
+            if (curSlug == opts[i].slug) {
+                m_consolePickerCursor = static_cast<int>(i) + 1;
+                break;
+            }
+        }
+    }
+    constexpr int kCols = 3;
+    constexpr int kVisRows = 4;
+    const int curRow = m_consolePickerCursor / kCols;
+    if (curRow >= kVisRows) {
+        m_consolePickerScroll = curRow - kVisRows + 1;
+    }
+    m_audio.play(SoundId::OpenModal);
+    app().requestRedraw();
+}
+
+void ChrysalisApp::applyConsoleOverrideForEntry(const std::string& key, const std::string& slug) {
+    if (key.empty() || !m_lib.findByKey(key)) return;
+
+    const bool isRetroSlug = (!slug.empty() && slug != "switch" && slug != "homebrew");
+    const std::string newFolderId = isRetroSlug ? ("tico:" + slug) : std::string{};
+    const bool hadFolderBefore = isRetroSlug ? m_lib.hasFolderId(newFolderId) : true;
+
+    m_cfg.setConsoleOverride(key, slug);
+
+    // Clear raw pointer caches BEFORE applyConsoleOverrides() rebuilds m_folders!
+    m_visible.clear();
+    m_folderPeekEntries.clear();
+    m_lib.applyConsoleOverrides(m_cfg);
+
+    // Invalidate all per-selection / TrophyNX / RA / Details caches immediately
+    m_cachedPillKey.clear();
+    m_cachedDetailsRaKey.clear();
+    m_cachedDetailsTrophyTid = 0;
+    m_cachedDetailsTrophyRev = ~0ULL;
+    m_cachedSoftInfoKey.clear();
+    m_heroBlurCacheValid = false;
+
+    // If we were inside a console folder that just emptied out, exit cleanly
+    if (m_activeFolder.rfind("tico:", 0) == 0 && !m_lib.hasFolderId(m_activeFolder)) {
+        m_activeFolder.clear();
+    }
+
+    rebuildVisibleList(true, key);
+
+    if (m_screen == ActiveScreen::GameDetails) {
+        // Keep GameDetails locked onto this exact title even if it moved into a new console folder
+        if (!selectedEntry() || selectedEntry()->key != key) {
+            if (isRetroSlug && m_lib.hasFolderId(newFolderId)) {
+                m_activeFolder = newFolderId;
+                rebuildVisibleList(true, key);
+            } else if (slug == "homebrew") {
+                m_activeFolder = "hb";
+                rebuildVisibleList(true, key);
+            } else if (slug == "switch") {
+                m_activeFolder = "switch";
+                rebuildVisibleList(true, key);
+            } else {
+                m_activeFolder.clear();
+                rebuildVisibleList(true, key);
+                if (!selectedEntry() || selectedEntry()->key != key) {
+                    if (const LibraryEntry* refreshed = m_lib.findByKey(key);
+                        refreshed && !refreshed->ticoSystem.empty()) {
+                        m_activeFolder = "tico:" + refreshed->ticoSystem;
+                        rebuildVisibleList(true, key);
+                    }
+                }
+            }
+            if (!selectedEntry() || selectedEntry()->key != key) {
+                m_screen = ActiveScreen::Home;
+                m_activeFolder.clear();
+                rebuildVisibleList(false);
+            }
+        }
+        if (const LibraryEntry* sel = selectedEntry()) {
+            refreshDetailsRaCache(sel);
+            refreshDetailsTrophyCache(sel);
+        }
+    } else if (m_activeFolder.empty() && isRetroSlug &&
+               (!selectedEntry() || selectedEntry()->key != key)) {
+        // Game moved off root HOME into its console folder — highlight that folder right away!
+        rebuildVisibleList(true, "fld:" + newFolderId);
+    }
+
+    if (slug.empty()) {
+        showToast("Console reset to Auto (Default)", 2.2f);
+        m_audio.play(SoundId::ToggleOff);
+    } else {
+        const ConsoleOption* opt = LibraryManager::findConsoleOption(slug);
+        const std::string cname = opt ? opt->name : slug;
+        if (isRetroSlug) {
+            showToast(hadFolderBefore
+                          ? ("Moved to " + cname + " folder")
+                          : ("Set to " + cname + " — created " + cname + " folder!"),
+                      2.6f);
+        } else {
+            showToast("Console set to " + cname, 2.2f);
+        }
+        m_audio.play(SoundId::ToggleOn);
+    }
+    triggerHapticTick(0.07f, 14);
+    app().requestRedraw();
+}
+
+void ChrysalisApp::handleConsolePickerInput(const NavDirs& nav) {
+    auto& in = app().input();
+    if (in.isDown(nxui::Button::B)) {
+        m_consolePickerOpen = false;
+        m_audio.play(SoundId::Back);
+        return;
+    }
+
+    const auto& opts = LibraryManager::allConsoleOptions();
+    const int totalItems = 1 + static_cast<int>(opts.size()); // 0 = Auto (Default), 1..36 = consoles
+    constexpr int kCols = 3;
+    constexpr int kVisRows = 4;
+    constexpr int kPageItems = kCols * kVisRows;
+    m_consolePickerCursor = std::clamp(m_consolePickerCursor, 0, totalItems - 1);
+
+    if (in.isDown(nxui::Button::Y)) {
+        const std::string key = m_consolePickerKey;
+        m_consolePickerOpen = false;
+        applyConsoleOverrideForEntry(key, "");
+        return;
+    }
+
+    if (nav.left && m_consolePickerCursor > 0) {
+        --m_consolePickerCursor;
+        m_audio.play(SoundId::Move);
+        return;
+    }
+    if (nav.right && m_consolePickerCursor + 1 < totalItems) {
+        ++m_consolePickerCursor;
+        m_audio.play(SoundId::Move);
+        return;
+    }
+    if (nav.up && m_consolePickerCursor >= kCols) {
+        m_consolePickerCursor -= kCols;
+        m_audio.play(SoundId::Move);
+        return;
+    }
+    if (nav.down) {
+        if (m_consolePickerCursor + kCols < totalItems) {
+            m_consolePickerCursor += kCols;
+            m_audio.play(SoundId::Move);
+            return;
+        } else if ((m_consolePickerCursor / kCols) < ((totalItems - 1) / kCols)) {
+            m_consolePickerCursor = totalItems - 1;
+            m_audio.play(SoundId::Move);
+            return;
+        }
+    }
+    if (in.isDown(nxui::Button::L) || in.isDown(nxui::Button::ZL)) {
+        const int next = std::max(0, m_consolePickerCursor - kPageItems);
+        if (next != m_consolePickerCursor) {
+            m_consolePickerCursor = next;
+            m_audio.play(SoundId::Tab);
+        }
+        return;
+    }
+    if (in.isDown(nxui::Button::R) || in.isDown(nxui::Button::ZR)) {
+        const int next = std::min(totalItems - 1, m_consolePickerCursor + kPageItems);
+        if (next != m_consolePickerCursor) {
+            m_consolePickerCursor = next;
+            m_audio.play(SoundId::Tab);
+        }
+        return;
+    }
+
+    bool touchAct = false;
+    if (in.touchUp() && in.touchDuration() < 0.35f) {
+        const float tx = in.touchX(), ty = in.touchY();
+        if (m_consolePickerCardRect.width > 0.f && !m_consolePickerCardRect.contains(tx, ty)) {
+            m_consolePickerOpen = false;
+            m_audio.play(SoundId::Back);
+            return;
+        }
+        const int startIdx = m_consolePickerScroll * kCols;
+        for (int vis = 0; vis < kPageItems && (startIdx + vis) < totalItems; ++vis) {
+            if (m_consolePickerItemRects[vis].width > 0.f &&
+                m_consolePickerItemRects[vis].contains(tx, ty)) {
+                m_consolePickerCursor = startIdx + vis;
+                touchAct = true;
+                break;
+            }
+        }
+    }
+
+    if (!in.isDown(nxui::Button::A) && !touchAct) return;
+
+    const std::string key = m_consolePickerKey;
+    const std::string chosenSlug = (m_consolePickerCursor == 0)
+        ? std::string{}
+        : std::string(opts[static_cast<size_t>(m_consolePickerCursor - 1)].slug);
+    m_consolePickerOpen = false;
+    applyConsoleOverrideForEntry(key, chosenSlug);
+}
+
+void ChrysalisApp::renderConsolePickerModal(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.72f));
+
+    const nxui::Rect card{130.f, 54.f, 1020.f, 612.f};
+    m_consolePickerCardRect = card;
+    draw::drawShadow(ren, card, 28.f, 0.44f);
+    ren.drawRoundedRect(card, pal.cardBg, 28.f);
+    ren.drawRoundedRectOutline(card, pal.accentMint, 28.f, 1.8f);
+
+    const LibraryEntry* ent = m_lib.findByKey(m_consolePickerKey);
+    std::string curOverride = m_cfg.getConsoleOverride(m_consolePickerKey);
+    for (char& ch : curOverride) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const std::string curPlat = ent ? ent->platform : std::string("Switch");
+    const std::string autoPlat = (ent && !ent->origPlatform.empty()) ? ent->origPlatform : curPlat;
+
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRetro,
+                            {card.x + 40.f, card.y + 42.f}, pal.accentMint, 28.f);
+    ren.drawText("Change Console / Platform", {card.x + 66.f, card.y + 20.f},
+                 &m_fonts.heading, pal.textPrimary);
+    ren.drawText(draw::ellipsize(m_consolePickerTitle, m_fonts.small, 560.f),
+                 {card.x + 66.f, card.y + 49.f}, &m_fonts.small, pal.textSecondary);
+
+    // Current console status badge on header right
+    const std::string badgeTxt = curOverride.empty()
+        ? ("Auto: " + curPlat)
+        : ("Current: " + curPlat);
+    const nxui::Vec2 bsz = m_fonts.small.measure(badgeTxt);
+    const nxui::Rect statusPill{card.right() - bsz.x - 52.f, card.y + 26.f, bsz.x + 28.f, 32.f};
+    ren.drawRoundedRect(statusPill, pal.accentMint.withAlpha(0.16f), 16.f);
+    ren.drawRoundedRectOutline(statusPill, pal.accentMint.withAlpha(0.60f), 16.f, 1.2f);
+    ren.drawText(badgeTxt, {statusPill.x + 14.f, statusPill.center().y - bsz.y * 0.5f - 0.5f},
+                 &m_fonts.small, pal.accentMint);
+
+    ren.drawRect({card.x + 24.f, card.y + 78.f, card.width - 48.f, 1.f}, pal.cardDivider);
+
+    const auto& opts = LibraryManager::allConsoleOptions();
+    const int totalItems = 1 + static_cast<int>(opts.size());
+    constexpr int kCols = 3;
+    constexpr int kVisRows = 4;
+    constexpr int kPageItems = kCols * kVisRows;
+    const int totalRows = (totalItems + kCols - 1) / kCols;
+
+    m_consolePickerCursor = std::clamp(m_consolePickerCursor, 0, totalItems - 1);
+    const int curRow = m_consolePickerCursor / kCols;
+    if (curRow < m_consolePickerScroll) m_consolePickerScroll = curRow;
+    if (curRow >= m_consolePickerScroll + kVisRows) m_consolePickerScroll = curRow - kVisRows + 1;
+    m_consolePickerScroll = std::clamp(m_consolePickerScroll, 0, std::max(0, totalRows - kVisRows));
+
+    for (auto& r : m_consolePickerItemRects) r = {};
+
+    const float gridX = card.x + 24.f;
+    const float gridY = card.y + 92.f;
+    constexpr float gapX = 12.f;
+    constexpr float gapY = 12.f;
+    const float gridW = card.width - 62.f; // Leaves space for scrollbar on right
+    const float cellW = (gridW - gapX * (kCols - 1)) / static_cast<float>(kCols);
+    constexpr float cellH = 106.f;
+
+    const int startIdx = m_consolePickerScroll * kCols;
+    for (int vis = 0; vis < kPageItems; ++vis) {
+        const int idx = startIdx + vis;
+        if (idx >= totalItems) break;
+
+        const int r = vis / kCols;
+        const int c = vis % kCols;
+        const nxui::Rect cr{gridX + c * (cellW + gapX), gridY + r * (cellH + gapY), cellW, cellH};
+        m_consolePickerItemRects[vis] = cr;
+
+        const bool foc = (idx == m_consolePickerCursor);
+        const bool isAuto = (idx == 0);
+        const ConsoleOption* opt = isAuto ? nullptr : &opts[static_cast<size_t>(idx - 1)];
+        const bool isActive = isAuto
+            ? curOverride.empty()
+            : (!curOverride.empty() && curOverride == opt->slug);
+
+        const nxui::Color tileBg = foc
+            ? pal.accentMint.withAlpha(0.18f)
+            : (isActive ? pal.accentMint.withAlpha(0.09f) : pal.cardSubtle);
+        ren.drawRoundedRect(cr, tileBg, 16.f);
+        if (foc) {
+            ren.drawRoundedRectOutline(cr, pal.accentMint, 16.f, 2.2f);
+        } else if (isActive) {
+            ren.drawRoundedRectOutline(cr, pal.accentMint.withAlpha(0.55f), 16.f, 1.3f);
+        }
+
+        // Left console logo medallion (96x74px)
+        const nxui::Rect med{cr.x + 12.f, cr.center().y - 37.f, 96.f, 74.f};
+        if (isAuto) {
+            ren.drawRoundedRect(med, pal.accentMint.withAlpha(0.18f), 13.f);
+            ren.drawRoundedRectOutline(med, pal.accentMint.withAlpha(0.55f), 13.f, 1.2f);
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kRefresh,
+                                    med.center(), pal.accentMint, 30.f);
+        } else {
+            const nxui::Color colTop(opt->colorTop);
+            const bool isSwitch = (std::string_view(opt->slug) == "switch");
+            const bool isHb = (std::string_view(opt->slug) == "homebrew");
+            if (isSwitch) {
+                ren.drawRoundedRect(med, colTop, 13.f);
+                ren.drawRoundedRectOutline(med, nxui::Color(1.f, 1.f, 1.f, 0.35f), 13.f, 1.1f);
+            } else {
+                ren.drawRoundedRect(med, nxui::Color(0x131722F0u), 13.f);
+                ren.drawRoundedRectOutline(med, colTop.withAlpha(0.82f), 13.f, 1.4f);
+            }
+            const nxui::Rect logoBox{med.x + 10.f, med.y + 10.f, med.width - 20.f, med.height - 20.f};
+            if (!draw::drawPlatformLogoContain(ren, logoBox, opt->badgeTag, isHb, opt->isRetro)) {
+                draw::drawGlyphCentered(ren, m_fonts.icons,
+                                        isHb ? draw::icon::kCode : draw::icon::kGamepad,
+                                        med.center(), colTop, 28.f);
+            }
+        }
+
+        // Right-side title, folder status & ACTIVE pill
+        const float tx = med.right() + 12.f;
+        const float maxTextW = cr.right() - tx - 12.f;
+        const std::string titleStr = isAuto ? "Auto (Default)" : std::string(opt->name);
+
+        if (isActive) {
+            const nxui::Vec2 asz = m_fonts.micro.measure("ACTIVE");
+            const nxui::Rect aPill{cr.right() - asz.x - 22.f, cr.y + 9.f, asz.x + 14.f, 19.f};
+            ren.drawRoundedRect(aPill, pal.accentMint, 9.5f);
+            ren.drawText("ACTIVE", {aPill.x + 7.f, aPill.center().y - asz.y * 0.5f - 0.5f},
+                         &m_fonts.micro, nxui::Color(0x0E131BFFu));
+        }
+
+        const float titleY = isActive ? (cr.y + 34.f) : (cr.y + 30.f);
+        const float subY   = isActive ? (cr.y + 60.f) : (cr.y + 56.f);
+        ren.drawText(draw::ellipsize(titleStr, m_fonts.body, maxTextW),
+                     {tx, titleY}, &m_fonts.body, pal.textPrimary);
+
+        std::string subStr;
+        nxui::Color subCol = pal.textMuted;
+        if (isAuto) {
+            subStr = "Default: " + autoPlat;
+        } else if (opt->isRetro) {
+            const bool exists = m_lib.hasFolderId(std::string("tico:") + opt->slug);
+            subStr = exists ? "Moves to folder" : "+ Creates new folder";
+            subCol = exists ? pal.textSecondary : pal.accentMint;
+        } else if (std::string_view(opt->slug) == "switch") {
+            subStr = "Switch library";
+        } else {
+            subStr = "Homebrew folder";
+        }
+        ren.drawText(draw::ellipsize(subStr, m_fonts.micro, maxTextW),
+                     {tx, subY}, &m_fonts.micro, subCol);
+    }
+
+    // Vertical scrollbar on right of grid
+    if (totalRows > kVisRows) {
+        const nxui::Rect sbTrack{card.right() - 24.f, gridY, 6.f, kVisRows * cellH + (kVisRows - 1) * gapY};
+        const float maxScroll = static_cast<float>(totalRows - kVisRows);
+        const float scrollFrac = (maxScroll > 0.f) ? (static_cast<float>(m_consolePickerScroll) / maxScroll) : 0.f;
+        const float visFrac = static_cast<float>(kVisRows) / static_cast<float>(totalRows);
+        draw::drawScrollbar(ren, pal, sbTrack, scrollFrac, visFrac);
+    }
+
+    // Footer bar
+    ren.drawRect({card.x + 24.f, card.bottom() - 48.f, card.width - 48.f, 1.f}, pal.cardDivider);
+    ren.drawText("A / Tap: Set Console   •   L / R: Page   •   Y: Reset to Auto   •   B: Cancel",
+                 {card.x + 26.f, card.bottom() - 32.f}, &m_fonts.micro, pal.textMuted);
+
+    const std::string cntStr = std::to_string(m_consolePickerCursor + 1) + " / " + std::to_string(totalItems);
+    const nxui::Vec2 csz = m_fonts.micro.measure(cntStr);
+    ren.drawText(cntStr, {card.right() - csz.x - 26.f, card.bottom() - 32.f}, &m_fonts.micro, pal.textMuted);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // 7. v2.0 QR PHONE-TO-SWITCH COMPANION MODAL
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -2421,7 +2803,7 @@ void rebuildPickPoolAndSpin(Config& cfg,
     for (const auto& up : lib.allItems()) {
         if (!up || up->kind == EntryKind::Folder) continue;
         if (up->kind == EntryKind::HomebrewNro) continue;
-        if (cfg.isHidden(up->key)) continue;
+        if (cfg.isPubliclyExcluded(up->key)) continue;
         if (isExcludedPickUtility(*up)) continue;
 
         const uint64_t psec = playSecFor(*up);

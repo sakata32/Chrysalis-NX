@@ -110,6 +110,7 @@ struct Config {
     bool showFftVisualizer = true;    // Music drawer FFT spectrum bars
     bool zeroKeyArtFallback = true;   // Steam Store CDN + nlib.cc/tinfoil.media + Libretro zero-key fallback
     bool oledIdleDim = true;          // Gentle OLED idle dim overlay
+    bool docked1080p = true;          // Native 1920x1080 docked rendering (auto-switches live; 0% handheld hit)
     float mediaVolume = 0.85f;        // Separate YouTube Music / Video volume from HOME bgmVolume
     std::string customLockWallpaper;  // Optional custom lock screen image path
     int returnAnimStyle = 0;          // 0=Smooth Shrink, 1=Crossfade, 2=Off
@@ -146,6 +147,9 @@ struct Config {
 
     // Discord integration settings (all optional / opt-in; user-token RPC is off by default)
     bool discordRpcEnabled = false;
+    bool discordPinEnabled = false;   // Optional 4-digit PIN lock protecting Discord drawer & alerts
+    std::string discordPinHash;       // Salted 64-bit hex hash of the 4-digit Discord PIN
+    std::string lockedFolderPinHash;  // Salted 64-bit hex hash of the 4-digit Locked Games Vault PIN
     std::string discordCompanionUrl;  // e.g. "http://192.168.1.50:51966" (PC Companion for official Discord RPC + Social)
     std::string discordWebhookUrl;    // Optional Discord channel webhook for 1-tap "Now Playing" share
     std::string discordBotToken;      // Optional official Discord Bot token (for private server feed)
@@ -153,7 +157,9 @@ struct Config {
 
     std::vector<uint64_t> favoriteTitleIds;
     std::vector<std::string> hiddenKeys;
+    std::vector<std::string> lockedKeys; // PIN-protected games inside the Locked Games Vault folder
     std::unordered_map<std::string, std::string> customNames;
+    std::unordered_map<std::string, std::string> consoleOverrides; // entry.key -> canonical console slug
     std::vector<CustomFolder> customFolders;
     std::vector<std::string> customOrder;                                         // Manual icon order on Home (folders + games)
     std::unordered_map<std::string, std::vector<std::string>> customFolderOrders; // Manual icon order inside built-in folders
@@ -165,6 +171,7 @@ struct Config {
     // O(1) lookup mirrors (rebuilt on load/mutators so render loops never do O(N^2) scans!)
     std::unordered_set<uint64_t> favoriteSet;
     std::unordered_set<std::string> hiddenSet;
+    std::unordered_set<std::string> lockedSet;
     std::unordered_set<std::string> seenGiftSet;
 
     static constexpr const char* kBaseDir       = "sdmc:/switch/ChrysalisNX";
@@ -182,7 +189,24 @@ struct Config {
     mutable uint64_t m_diskSize = 0;
     mutable uint64_t m_diskHash = 0;
 
+    std::string getConsoleOverride(const std::string& key) const;
+    void setConsoleOverride(const std::string& key, const std::string& slug);
+
+    // Discord & Locked Games Vault 4-digit PIN Lock helpers (never stores raw PIN in config.json)
+    static std::string hashDiscordPin(const std::string& pin);
+    static std::string hashVaultPin(const std::string& pin);
+    bool hasDiscordPinLock() const { return discordPinEnabled && !discordPinHash.empty(); }
+    bool verifyDiscordPin(const std::string& pin) const {
+        return !discordPinHash.empty() && hashDiscordPin(pin) == discordPinHash;
+    }
+    bool hasVaultPin() const { return !lockedFolderPinHash.empty(); }
+    bool verifyVaultPin(const std::string& pin) const {
+        return !lockedFolderPinHash.empty() && hashVaultPin(pin) == lockedFolderPinHash;
+    }
+
     void load();
+    // Lightweight pre-GPU check before swapchain creation (defaults to true)
+    static bool peekDocked1080p();
     void save() const;         // Non-blocking async disk commit (zero UI-thread SD freezes!)
     void saveSync() const;     // Blocking disk commit (used on sleep/shutdown/reboot)
     static void flushPendingSaves();
@@ -193,6 +217,10 @@ struct Config {
     void toggleFavorite(uint64_t tid);
     bool isHidden(const std::string& key) const;
     void toggleHidden(const std::string& key);
+    bool isLocked(const std::string& key) const;
+    bool isPubliclyExcluded(const std::string& key) const { return isHidden(key) || isLocked(key); }
+    void setLocked(const std::string& key, bool locked);
+    void clearAllLocked();
     bool isGiftSeen(const std::string& key) const;
     void markGiftSeen(const std::string& key);
     uint8_t getGameStatus(const std::string& key) const;

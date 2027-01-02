@@ -1221,7 +1221,7 @@ long SpotifyService::httpRequest(const std::shared_ptr<State>& st, void* curlHan
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.3.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Chrysalis-NX/2.4.0");
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 4L);
     // C-03: Lock strictly to HTTPS and disable redirects on authenticated token/API calls!

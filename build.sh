@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
 TOOLCHAIN="${DEVKITPRO}/cmake/Switch.cmake"
 JOBS="${JOBS:-$(nproc)}"
-VERSION="${VERSION:-2.3.1}"
+VERSION="${VERSION:-2.4.0}"
 
 export DEVKITPRO
 export PATH="${DEVKITPRO}/tools/bin:${DEVKITPRO}/devkitA64/bin:${PATH}"
@@ -33,9 +33,9 @@ if [ ! -f "${STRATO_LIB}" ]; then
             dkp-pacman -Sy --noconfirm libnx || echo "dkp-pacman failed (e.g. HTTP 403); falling back to switchbrew/libnx source..."
         fi
         if ! grep -q "pglGetHostContentMetaInfo" "${DEVKITPRO}/libnx/include/switch/services/pgl.h" 2>/dev/null; then
-            echo "Building latest libnx directly from https://github.com/switchbrew/libnx ..."
+            echo "Building libnx v4.12.0 directly from https://github.com/switchbrew/libnx ..."
             rm -rf /tmp/libnx_build
-            git clone --depth 1 https://github.com/switchbrew/libnx.git /tmp/libnx_build
+            git clone --depth 1 --branch v4.12.0 https://github.com/switchbrew/libnx.git /tmp/libnx_build
             make -C /tmp/libnx_build/nx -j"${JOBS}"
             make -C /tmp/libnx_build/nx install
             rm -rf /tmp/libnx_build

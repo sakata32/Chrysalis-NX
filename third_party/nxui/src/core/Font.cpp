@@ -3,6 +3,7 @@
 #include <nxui/core/GpuDevice.hpp>
 #include <SDL2/SDL.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -69,12 +70,16 @@ void Font::closePrimary() {
     }
     m_ownedFontData.clear();
     m_ownedFontData.shrink_to_fit();
+    m_extFontData = nullptr;
+    m_extFontSize = 0;
+    m_fontPath.clear();
 }
 
 void Font::clearFallbacks() {
     for (TTF_Font* face : m_fallbacks)
         TTF_CloseFont(face);
     m_fallbacks.clear();
+    m_fallbackMemSources.clear();
 }
 
 bool Font::load(GpuDevice& gpu, Renderer& ren,
@@ -113,10 +118,13 @@ bool Font::load(GpuDevice& gpu, Renderer& ren,
     clearFallbacks();
     closePrimary();
     m_ownedFontData = std::move(memBuf);
+    m_fontPath = path;
     m_font = newFont;
     m_gpu = &gpu;
     m_ren = &ren;
     m_ptSize = ptSize;
+    m_logicalPtSize = ptSize;
+    m_rasterScale = 1.0f;
     ++m_revision;
     clearCache();
     return true;
@@ -131,10 +139,14 @@ bool Font::loadFromMemory(GpuDevice& gpu, Renderer& ren,
 
     clearFallbacks();
     closePrimary();
+    m_extFontData = data;
+    m_extFontSize = size;
     m_font = newFont;
     m_gpu = &gpu;
     m_ren = &ren;
     m_ptSize = ptSize;
+    m_logicalPtSize = ptSize;
+    m_rasterScale = 1.0f;
     ++m_revision;
     clearCache();
     return true;
@@ -147,6 +159,52 @@ bool Font::addFallbackFromMemory(const void* data, std::size_t size) {
     if (!face)
         return false;
     m_fallbacks.push_back(face);
+    m_fallbackMemSources.emplace_back(data, size);
+    ++m_revision;
+    clearCache();
+    return true;
+}
+
+bool Font::setRasterScale(float scale) {
+    scale = std::clamp(scale, 1.0f, 2.0f);
+    if (!m_font || m_logicalPtSize <= 0)
+        return false;
+    if (std::fabs(scale - m_rasterScale) < 0.01f)
+        return false;
+
+    const int newPt = std::max(6, static_cast<int>(std::lround(static_cast<float>(m_logicalPtSize) * scale)));
+    TTF_Font* newPrimary = nullptr;
+    if (!m_ownedFontData.empty()) {
+        newPrimary = openMemoryFace(m_ownedFontData.data(), m_ownedFontData.size(), newPt);
+    } else if (m_extFontData && m_extFontSize > 0) {
+        newPrimary = openMemoryFace(m_extFontData, m_extFontSize, newPt);
+    } else if (!m_fontPath.empty()) {
+        newPrimary = TTF_OpenFont(m_fontPath.c_str(), newPt);
+    }
+    if (!newPrimary)
+        return false;
+
+    if (m_gpu) {
+        m_gpu->waitForTextureUploads();
+        m_gpu->waitIdle();
+    }
+
+    std::vector<TTF_Font*> newFallbacks;
+    newFallbacks.reserve(m_fallbackMemSources.size());
+    for (const auto& [srcData, srcSize] : m_fallbackMemSources) {
+        if (TTF_Font* fb = openMemoryFace(srcData, srcSize, newPt)) {
+            newFallbacks.push_back(fb);
+        }
+    }
+
+    TTF_CloseFont(m_font);
+    m_font = newPrimary;
+    for (TTF_Font* oldFb : m_fallbacks)
+        TTF_CloseFont(oldFb);
+    m_fallbacks = std::move(newFallbacks);
+
+    m_ptSize = newPt;
+    m_rasterScale = scale;
     ++m_revision;
     clearCache();
     return true;
@@ -280,10 +338,11 @@ SDL_Surface* Font::renderTextSurface(const std::string& text) const {
 
 Vec2 Font::measure(const std::string& text) const {
     if (!m_font || text.empty()) return {0, 0};
+    const float invScale = (m_rasterScale > 0.01f) ? (1.0f / m_rasterScale) : 1.0f;
     const auto cached = m_lruMap.find(text);
     if (cached != m_lruMap.end())
-        return {static_cast<float>(cached->second->w),
-                static_cast<float>(cached->second->h)};
+        return {static_cast<float>(cached->second->w) * invScale,
+                static_cast<float>(cached->second->h) * invScale};
 
     const auto mhit = m_measureCache.find(text);
     if (mhit != m_measureCache.end())
@@ -293,7 +352,7 @@ Vec2 Font::measure(const std::string& text) const {
     if (primaryCovers(text)) {
         int w = 0, h = 0;
         TTF_SizeUTF8(m_font, text.c_str(), &w, &h);
-        result = {(float)w, (float)h};
+        result = {static_cast<float>(w) * invScale, static_cast<float>(h) * invScale};
     } else {
         int totalAdvance = 0;
         int maxAscent = 0;
@@ -314,8 +373,8 @@ Vec2 Font::measure(const std::string& text) const {
             maxAscent = std::max(maxAscent, TTF_FontAscent(face));
             maxDescent = std::max(maxDescent, -TTF_FontDescent(face));
         }
-        result = {static_cast<float>(std::max(1, totalAdvance)),
-                  static_cast<float>(std::max(1, maxAscent + maxDescent))};
+        result = {static_cast<float>(std::max(1, totalAdvance)) * invScale,
+                  static_cast<float>(std::max(1, maxAscent + maxDescent)) * invScale};
     }
     if (m_measureCache.size() > 512) m_measureCache.clear();
     m_measureCache[text] = result;
@@ -372,9 +431,10 @@ Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& tex
          kTextureAllocationAlignment - 1u) &
         ~(kTextureAllocationAlignment - 1u);
 
+    const std::size_t maxCacheBytes = (m_rasterScale > 1.05f) ? (kMaxCacheBytes * 2u) : kMaxCacheBytes;
     auto overBudget = [&]() {
         return m_lruList.size() >= kMaxCacheEntries ||
-               m_cacheBytes + estimatedBytes > kMaxCacheBytes ||
+               m_cacheBytes + estimatedBytes > maxCacheBytes ||
                gpu.imageMemoryAvailableEffective() < estimatedBytes + kGpuHeadroom;
     };
 
@@ -410,7 +470,7 @@ Texture* Font::getOrRender(GpuDevice& gpu, Renderer& ren, const std::string& tex
                 gpu.imageMemoryAvailableEffective() < estimatedBytes + kGpuHeadroom;
             const bool hardBurstExceeded =
                 m_lruList.size() >= kMaxCacheEntries + 64u ||
-                m_cacheBytes + estimatedBytes > kMaxCacheBytes + (2u * 1024u * 1024u);
+                m_cacheBytes + estimatedBytes > maxCacheBytes + (2u * 1024u * 1024u);
             m_maintenanceRequested = true;
             if (gpuTight || hardBurstExceeded) {
                 SDL_UnlockSurface(rgba);
@@ -449,8 +509,9 @@ void Font::draw(Renderer& ren, const std::string& text,
     Texture* tex = getOrRender(*m_gpu, ren, text);
     if (!tex || !tex->valid()) return;
 
-    float w = tex->width()  * scale;
-    float h = tex->height() * scale;
+    const float invScale = (m_rasterScale > 0.01f) ? (1.0f / m_rasterScale) : 1.0f;
+    float w = static_cast<float>(tex->width())  * invScale * scale;
+    float h = static_cast<float>(tex->height()) * invScale * scale;
     ren.drawTexture(tex, {pos.x, pos.y, w, h}, color);
 }
 

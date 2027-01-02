@@ -169,7 +169,7 @@ add_executable(ChrysalisNX ${CHRYSALIS_SOURCES})
 
 target_compile_definitions(ChrysalisNX PRIVATE
     __SWITCH__
-    CHRYSALIS_VERSION="2.3.1"
+    CHRYSALIS_VERSION="2.4.0"
     $<$<BOOL:${CHRYSALIS_QLAUNCH}>:CHRYSALIS_QLAUNCH=1>
 )
 
@@ -267,7 +267,7 @@ else()
 
     add_custom_command(
         OUTPUT ${NACP_FILE}
-        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "2.3.1" ${NACP_FILE}
+        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis" "Chrysalis-NX" "2.4.0" ${NACP_FILE}
         COMMENT "Generating ChrysalisNX.nacp"
     )
 

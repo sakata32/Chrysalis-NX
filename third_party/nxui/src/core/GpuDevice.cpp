@@ -172,9 +172,40 @@ bool GpuDevice::initialize() {
     m_imgDescOff = m_dataPool.alloc(MAX_TEXTURES * sizeof(DkImageDescriptor), DK_IMAGE_DESCRIPTOR_ALIGNMENT);
     m_samDescOff = m_dataPool.alloc(MAX_SAMPLERS * sizeof(DkSamplerDescriptor), DK_SAMPLER_DESCRIPTOR_ALIGNMENT);
 
-    if (!createFramebuffers()) return false;
-    if (!createDepthStencil()) return false;
-    // Offscreen blur targets are optional on ultra-tight Switch 1 pools
+    m_allocW = FB_WIDTH;
+    m_allocH = FB_HEIGHT;
+    m_physW  = FB_WIDTH;
+    m_physH  = FB_HEIGHT;
+
+    // Native 1080p Docked allocation: strictly gated on user setting + >= 112 MiB heap
+    // (+9.9 MiB total for double-buffered 1080p + S8 stencil; works on 128/160 MiB QLaunch
+    // Applet Pools while still keeping tight 64-96 MiB suspended-game pools at 720p!)
+    constexpr int kDockedW = 1920;
+    constexpr int kDockedH = 1080;
+    bool created1080 = false;
+    if (s_docked1080pAllowed && heapBytes >= 112u * 1024u * 1024u) {
+        NWindow* win = nwindowGetDefault();
+        if (win && R_SUCCEEDED(nwindowSetDimensions(win, kDockedW, kDockedH))) {
+            m_allocW = kDockedW;
+            m_allocH = kDockedH;
+            if (createFramebuffers() && createDepthStencil()) {
+                created1080 = true;
+            } else {
+                m_dsImage = {};
+                m_dsPool.reset();
+                for (int i = 0; i < NUM_FB; ++i) m_fbImages[i] = {};
+                m_fbPool.reset();
+                m_allocW = FB_WIDTH;
+                m_allocH = FB_HEIGHT;
+                nwindowSetDimensions(win, FB_WIDTH, FB_HEIGHT);
+            }
+        }
+    }
+    if (!created1080) {
+        if (!createFramebuffers()) return false;
+        if (!createDepthStencil()) return false;
+    }
+    // Offscreen blur targets stay 640x360 even in 1080p (zero extra blur GPU time!)
     createOffscreenTargets();
 
     std::array<DkImage const*, NUM_FB> fbArray;
@@ -182,6 +213,35 @@ bool GpuDevice::initialize() {
     m_swapchain = dk::SwapchainMaker{m_dev, nwindowGetDefault(), fbArray}.create();
     if (!m_swapchain) return false;
 
+    const bool isDockedBoot = (appletGetOperationMode() == AppletOperationMode_Console);
+    m_physW = (created1080 && isDockedBoot) ? m_allocW : FB_WIDTH;
+    m_physH = (created1080 && isDockedBoot) ? m_allocH : FB_HEIGHT;
+    if (created1080) {
+        if (NWindow* win = nwindowGetDefault()) {
+            nwindowSetCrop(win, 0, 0, m_physW, m_physH);
+        }
+    }
+    logGpu("[GpuDevice] initialized alloc=%dx%d active=%dx%d heapMiB=%zu",
+           m_allocW, m_allocH, m_physW, m_physH, heapBytes / (1024u * 1024u));
+
+    return true;
+}
+
+bool GpuDevice::setDockedPresentation(bool docked) {
+    const int targetW = (docked && m_allocW > FB_WIDTH) ? m_allocW : FB_WIDTH;
+    const int targetH = (docked && m_allocH > FB_HEIGHT) ? m_allocH : FB_HEIGHT;
+    if (targetW == m_physW && targetH == m_physH) {
+        return false;
+    }
+    waitForTextureUploads();
+    waitIdle();
+    m_physW = targetW;
+    m_physH = targetH;
+    if (NWindow* win = nwindowGetDefault()) {
+        nwindowSetCrop(win, 0, 0, m_physW, m_physH);
+    }
+    logGpu("[GpuDevice] switched presentation crop -> %dx%d (alloc=%dx%d)",
+           m_physW, m_physH, m_allocW, m_allocH);
     return true;
 }
 
@@ -191,7 +251,7 @@ bool GpuDevice::createFramebuffers() {
         .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsagePresent |
                   DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression)
         .setFormat(DkImageFormat_RGBA8_Unorm)
-        .setDimensions(FB_WIDTH, FB_HEIGHT)
+        .setDimensions(static_cast<uint32_t>(m_allocW), static_cast<uint32_t>(m_allocH))
         .initialize(fbLayout);
 
     uint64_t fbSize  = fbLayout.getSize();
@@ -218,7 +278,7 @@ bool GpuDevice::createDepthStencil() {
     dk::ImageLayoutMaker{m_dev}
         .setFlags(DkImageFlags_UsageRender | DkImageFlags_HwCompression)
         .setFormat(DkImageFormat_S8)
-        .setDimensions(FB_WIDTH, FB_HEIGHT)
+        .setDimensions(static_cast<uint32_t>(m_allocW), static_cast<uint32_t>(m_allocH))
         .initialize(dsLayout);
 
     uint32_t dsSize = dsLayout.getSize();
@@ -377,6 +437,8 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
     waitForTextureUploads();
     waitIdle();
 
+    const int srcW = m_physW;
+    const int srcH = m_physH;
     const int fullW = FB_WIDTH;
     const int fullH = FB_HEIGHT;
     const bool useHalf = halfRes && m_offscreenReady;
@@ -439,8 +501,8 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
     if (useHalf) {
         dk::ImageView dstView{m_offImages[0]};
         const DkImageRect srcRect{0, 0, 0,
-                                  static_cast<uint32_t>(fullW),
-                                  static_cast<uint32_t>(fullH), 1};
+                                  static_cast<uint32_t>(srcW),
+                                  static_cast<uint32_t>(srcH), 1};
         const DkImageRect dstRect{0, 0, 0,
                                   static_cast<uint32_t>(outW),
                                   static_cast<uint32_t>(outH), 1};
@@ -449,10 +511,14 @@ bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
         srcView = dk::ImageView{m_offImages[0]};
     } else {
         dk::ImageView dstView{tempImage};
-        const DkImageRect rect{0, 0, 0,
-                               static_cast<uint32_t>(fullW),
-                               static_cast<uint32_t>(fullH), 1};
-        dlSlot.cmdbuf.blitImage(srcView, rect, dstView, rect, 0);
+        const DkImageRect srcRect{0, 0, 0,
+                                  static_cast<uint32_t>(srcW),
+                                  static_cast<uint32_t>(srcH), 1};
+        const DkImageRect dstRect{0, 0, 0,
+                                  static_cast<uint32_t>(fullW),
+                                  static_cast<uint32_t>(fullH), 1};
+        const uint32_t blitFlags = (srcW != fullW || srcH != fullH) ? DkBlitFlag_FilterLinear : 0u;
+        dlSlot.cmdbuf.blitImage(srcView, srcRect, dstView, dstRect, blitFlags);
         dlSlot.cmdbuf.barrier(DkBarrier_Full, DkInvalidateFlags_Image);
         srcView = dstView;
     }
@@ -553,10 +619,17 @@ void GpuDevice::recreateSwapchain() {
 
     m_swapchain = {};
 
+    NWindow* win = nwindowGetDefault();
+    if (win && m_allocW > FB_WIDTH) {
+        nwindowSetDimensions(win, m_allocW, m_allocH);
+    }
     std::array<DkImage const*, NUM_FB> fbArray;
     for (int i = 0; i < NUM_FB; ++i)
         fbArray[i] = &m_fbImages[i];
-    m_swapchain = dk::SwapchainMaker{m_dev, nwindowGetDefault(), fbArray}.create();
+    m_swapchain = dk::SwapchainMaker{m_dev, win, fbArray}.create();
+    if (win && m_allocW > FB_WIDTH) {
+        nwindowSetCrop(win, 0, 0, m_physW, m_physH);
+    }
 
     // Immediately present the pre-sleep framebuffer so the vi layer never
     // flashes black/garbage during the wake transition. The framebuffers still
@@ -596,10 +669,17 @@ void GpuDevice::remountDisplayForCaptureMitm() {
         ::__nx_vi_layer_id = newLayer;
     ::__nx_win_init();
 
+    NWindow* win = nwindowGetDefault();
+    if (win && m_allocW > FB_WIDTH) {
+        nwindowSetDimensions(win, m_allocW, m_allocH);
+    }
     std::array<DkImage const*, NUM_FB> fbArray;
     for (int i = 0; i < NUM_FB; ++i)
         fbArray[i] = &m_fbImages[i];
-    m_swapchain = dk::SwapchainMaker{m_dev, nwindowGetDefault(), fbArray}.create();
+    m_swapchain = dk::SwapchainMaker{m_dev, win, fbArray}.create();
+    if (win && m_allocW > FB_WIDTH) {
+        nwindowSetCrop(win, 0, 0, m_physW, m_physH);
+    }
 
     if (m_swapchain) {
         const int slot = m_queue.acquireImage(m_swapchain);

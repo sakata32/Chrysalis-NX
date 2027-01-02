@@ -49,7 +49,13 @@ public:
     void trimCache(std::size_t maxEntries = 72,
                    std::size_t maxBytes = 2u * 1024u * 1024u);
 
-    int ptSize() const { return m_ptSize; }
+    // Dynamic DPI raster scale (1.0 = 720p handheld, 1.5 = crisp 1080p docked).
+    // Reopens in-memory TTF faces at logicalPtSize * scale with zero SD I/O;
+    // measure() and draw() remain strictly in logical 1280x720 coordinates!
+    bool setRasterScale(float scale);
+    float rasterScale() const { return m_rasterScale; }
+
+    int ptSize() const { return m_logicalPtSize > 0 ? m_logicalPtSize : m_ptSize; }
     std::uint64_t revision() const { return m_revision; }
     bool valid() const { return m_font != nullptr; }
 
@@ -62,8 +68,14 @@ private:
 
     TTF_Font* m_font = nullptr;
     std::vector<uint8_t> m_ownedFontData;
+    const void* m_extFontData = nullptr;
+    std::size_t m_extFontSize = 0;
+    std::string m_fontPath;
     std::vector<TTF_Font*> m_fallbacks;
+    std::vector<std::pair<const void*, std::size_t>> m_fallbackMemSources;
     int       m_ptSize = 0;
+    int       m_logicalPtSize = 0;
+    float     m_rasterScale = 1.0f;
     GpuDevice* m_gpu = nullptr;
     Renderer*  m_ren = nullptr;
     std::uint64_t m_revision = 0;

@@ -22,6 +22,8 @@
 
 namespace chrysalis {
 
+extern size_t chrysalisHeapSizeBytes() __attribute__((weak));
+
 namespace {
 namespace fs = std::filesystem;
 
@@ -86,6 +88,9 @@ enum class SetId : int {
     HomebrewFolder,
     GiftWrap,
     ViewHidden,
+    VaultOpen,
+    VaultPinLock,
+    VaultPinChange,
     ResetCustomOrder,
     WebBrowserApp,
     ZeroKeyArt,
@@ -98,6 +103,8 @@ enum class SetId : int {
     SetRaKey,
     SyncRa,
     DiscordRpc,
+    DiscordPinLock,
+    DiscordPinChange,
     DefaultUser,
     RescanAll,
     MtpToggle,
@@ -130,6 +137,7 @@ enum class SetId : int {
     Brightness = 400,
     AutoBright,
     OledIdleDim,
+    Docked1080p,
     BurnIn,
     SystemTheme,
     TvRes,
@@ -191,7 +199,7 @@ struct SettingRow {
     const char* section = "";
     std::string label;
     std::string value;
-    const char* description = "";
+    std::string description;
     uint32_t glyph = draw::icon::kSettings;
     ControlKind kind = ControlKind::Action;
     bool boolState = false;
@@ -546,8 +554,15 @@ bool ChrysalisApp::syncExternalConfigAfterMtp(bool restartServices) {
         m_cachedDetailsRaRev = ~0ULL;
         m_cachedGlobalRaRev = ~0ULL;
         m_cachedPillKey.clear();
-        invalidateSettingsRowsCache();
-        rebuildVisibleList(true);
+        syncDockedPresentation();
+        {
+            const std::string prevKey = selectedEntry() ? selectedEntry()->key : std::string{};
+            m_visible.clear();
+            m_folderPeekEntries.clear();
+            m_lib.applyConsoleOverrides(m_cfg);
+            invalidateSettingsRowsCache();
+            rebuildVisibleList(true, prevKey);
+        }
     }
     return true;
 }
@@ -825,7 +840,16 @@ void ChrysalisApp::refreshSystemSettingsCache() {
         if (full.size() > 6) s.serialPrefix = full.substr(0, 6) + "••••••";
         else s.serialPrefix = full;
     }
-    s.docked = (appletGetOperationMode() == AppletOperationMode_Console);
+    const int liveOpMode = chrysalis::display::queryLiveOperationMode();
+    if (liveOpMode != m_lastOpMode) {
+        syncDockedPresentation(liveOpMode);
+    }
+    s.docked = (liveOpMode == static_cast<int>(AppletOperationMode_Console));
+    s.docked1080pCapable = app().gpu().is1080pCapable();
+    s.docked1080pActive  = app().gpu().is1080pActive();
+    if (chrysalisHeapSizeBytes) {
+        s.heapMiB = static_cast<int>(chrysalisHeapSizeBytes() / (1024u * 1024u));
+    }
 
     // 2. Controllers & Power Info
     s.joyLeftBatt = s.joyRightBatt = s.singleBatt = -1;
@@ -957,28 +981,28 @@ static std::vector<SettingRow> buildTabSettingsRows(
                               upSnap.state == UpdateState::ReadyToReboot);
 
     auto addToggle = [&](SetId id, const char* sec, std::string lbl, bool state,
-                         const char* desc, uint32_t glyph) {
-        rows.push_back({id, sec, std::move(lbl), state ? "On" : "Off", desc, glyph,
+                         std::string desc, uint32_t glyph) {
+        rows.push_back({id, sec, std::move(lbl), state ? "On" : "Off", std::move(desc), glyph,
                         ControlKind::Toggle, state, 0.f, false, false, tab});
     };
     auto addSlider = [&](SetId id, const char* sec, std::string lbl, float val01, std::string valTxt,
-                         const char* desc, uint32_t glyph) {
-        rows.push_back({id, sec, std::move(lbl), std::move(valTxt), desc, glyph,
+                         std::string desc, uint32_t glyph) {
+        rows.push_back({id, sec, std::move(lbl), std::move(valTxt), std::move(desc), glyph,
                         ControlKind::Slider, false, std::clamp(val01, 0.f, 1.f), false, false, tab});
     };
     auto addCycle = [&](SetId id, const char* sec, std::string lbl, std::string val,
-                        const char* desc, uint32_t glyph, bool hi = false) {
-        rows.push_back({id, sec, std::move(lbl), std::move(val), desc, glyph,
+                        std::string desc, uint32_t glyph, bool hi = false) {
+        rows.push_back({id, sec, std::move(lbl), std::move(val), std::move(desc), glyph,
                         ControlKind::Cycle, false, 0.f, hi, false, tab});
     };
     auto addAction = [&](SetId id, const char* sec, std::string lbl, std::string val,
-                         const char* desc, uint32_t glyph, bool hi = false, bool danger = false) {
-        rows.push_back({id, sec, std::move(lbl), std::move(val), desc, glyph,
+                         std::string desc, uint32_t glyph, bool hi = false, bool danger = false) {
+        rows.push_back({id, sec, std::move(lbl), std::move(val), std::move(desc), glyph,
                         ControlKind::Action, false, 0.f, hi, danger, tab});
     };
     auto addReadOnly = [&](SetId id, const char* sec, std::string lbl, std::string val,
-                           const char* desc, uint32_t glyph, bool hi = false) {
-        rows.push_back({id, sec, std::move(lbl), std::move(val), desc, glyph,
+                           std::string desc, uint32_t glyph, bool hi = false) {
+        rows.push_back({id, sec, std::move(lbl), std::move(val), std::move(desc), glyph,
                         ControlKind::ReadOnly, false, 0.f, hi, false, tab});
     };
 
@@ -1090,6 +1114,26 @@ static std::vector<SettingRow> buildTabSettingsRows(
                   cfg.hiddenKeys.empty() ? "None" : (std::to_string(cfg.hiddenKeys.size()) + " Hidden (Open)"),
                   "Browse hidden titles to launch or restore them back to HOME.",
                   draw::icon::kHide, !cfg.hiddenKeys.empty());
+        {
+            const size_t lockedN = cfg.lockedKeys.size();
+            std::string vaultVal = cfg.hasVaultPin()
+                ? (lockedN > 0 ? (std::to_string(lockedN) + " Locked (Open)") : "Empty (Open)")
+                : "Not Set Up";
+            addAction(SetId::VaultOpen, "Home & Navigation", "Locked Games Folder",
+                      vaultVal,
+                      "Open your PIN-protected Locked Games Vault folder (press - on any game to lock it).",
+                      draw::icon::kLock, lockedN > 0 || cfg.hasVaultPin());
+            addAction(SetId::VaultPinLock, "Home & Navigation", "Locked Games PIN",
+                      cfg.hasVaultPin() ? "Enabled (Remove & Unlock All)" : "Off (Set 4-Digit PIN)",
+                      "Protect locked games behind a 4-digit PIN. Removing the PIN unlocks all games back to HOME.",
+                      draw::icon::kKey);
+            if (cfg.hasVaultPin()) {
+                addAction(SetId::VaultPinChange, "Home & Navigation", "Change Locked Games PIN",
+                          "Update PIN",
+                          "Verify your current 4-digit Locked Games PIN and choose a new one.",
+                          draw::icon::kKey);
+            }
+        }
         if (!cfg.customOrder.empty() || !cfg.customFolderOrders.empty()) {
             addAction(SetId::ResetCustomOrder, "Home & Navigation", "Reset Custom Icon Order",
                       "Restore Default Order",
@@ -1149,6 +1193,16 @@ static std::vector<SettingRow> buildTabSettingsRows(
         addToggle(SetId::DiscordRpc, "Artwork & Services", "Discord Rich Presence", cfg.discordRpcEnabled,
                   "Display your active Switch game on Discord (off by default; zero background pm IPC when disabled).",
                   draw::icon::kCast);
+        addAction(SetId::DiscordPinLock, "Artwork & Services", "Discord PIN Lock",
+                  cfg.hasDiscordPinLock() ? "Enabled (4-Digit PIN)" : "Off (Set PIN)",
+                  "Require a 4-digit PIN whenever opening Discord and hide DM previews on HOME notifications.",
+                  draw::icon::kLock);
+        if (cfg.hasDiscordPinLock()) {
+            addAction(SetId::DiscordPinChange, "Artwork & Services", "Change Discord PIN",
+                      "Update PIN",
+                      "Verify your current 4-digit Discord PIN and set a new one.",
+                      draw::icon::kKey);
+        }
         addCycle(SetId::DefaultUser, "Artwork & Services", "Default Launch Profile", defUserLabel,
                  "Lock game launches to one Switch user profile or ask every time when multiple users exist.",
                  draw::icon::kPerson);
@@ -1277,6 +1331,19 @@ static std::vector<SettingRow> buildTabSettingsRows(
         addToggle(SetId::OledIdleDim, "Display & TV", "OLED Idle Dimming (90s)", cfg.oledIdleDim,
                   "Gently dims HOME after 90 seconds of inactivity to protect Switch OLED screens (never during video).",
                   draw::icon::kMoon);
+        std::string docked1080Sub;
+        if (!cfg.docked1080p) {
+            docked1080Sub = "Off — running 1280x720 in handheld and docked mode.";
+        } else if (ss.docked1080pActive) {
+            docked1080Sub = "Active now: 1920x1080 native (1.5x fonts)  •  0% handheld impact.";
+        } else if (ss.docked1080pCapable) {
+            docked1080Sub = "Ready: 720p handheld now, auto-switches live to 1920x1080 when docked.";
+        } else {
+            docked1080Sub = "720p this session (Applet Pool " + std::to_string(ss.heapMiB) +
+                            " MiB < 112 MiB or toggled mid-session; activates on next menu load).";
+        }
+        addToggle(SetId::Docked1080p, "Display & TV", "Native 1080p Docked Mode", cfg.docked1080p,
+                  std::move(docked1080Sub), draw::icon::kTv);
         addToggle(SetId::BurnIn, "Display & TV", "Screen Burn-In Reduction", ss.burnInReduction,
                   "Enable Horizon OS built-in backlight idle burn-in reduction.",
                   draw::icon::kBlur);
@@ -2162,6 +2229,30 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             rebuildVisibleList(false);
             m_audio.play(SoundId::Select);
             return;
+        case SetId::VaultOpen:
+            if (!pressA) return;
+            if (m_cfg.hasVaultPin()) {
+                openDiscordPinModal(DiscordPinMode::VaultUnlock);
+            } else if (!m_cfg.lockedKeys.empty()) {
+                openVaultFolderUnlocked();
+            } else {
+                openDiscordPinModal(DiscordPinMode::VaultSetNew);
+            }
+            return;
+        case SetId::VaultPinLock:
+            if (!pressA) return;
+            if (m_cfg.hasVaultPin()) {
+                openDiscordPinModal(DiscordPinMode::VaultDisable);
+            } else {
+                openDiscordPinModal(DiscordPinMode::VaultSetNew);
+            }
+            return;
+        case SetId::VaultPinChange:
+            if (!pressA) return;
+            if (m_cfg.hasVaultPin()) {
+                openDiscordPinModal(DiscordPinMode::VaultChangeOld);
+            }
+            return;
         case SetId::ResetCustomOrder:
             if (!pressA) return;
             openConfirmModal(
@@ -2308,6 +2399,20 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
                           : "Discord Rich Presence Disabled", 2.4f);
             m_audio.play(m_cfg.discordRpcEnabled ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
+            return;
+        case SetId::DiscordPinLock:
+            if (!pressA) return;
+            if (m_cfg.hasDiscordPinLock()) {
+                openDiscordPinModal(DiscordPinMode::Disable);
+            } else {
+                openDiscordPinModal(DiscordPinMode::SetNew);
+            }
+            return;
+        case SetId::DiscordPinChange:
+            if (!pressA) return;
+            if (m_cfg.hasDiscordPinLock()) {
+                openDiscordPinModal(DiscordPinMode::ChangeOld);
+            }
             return;
         case SetId::DefaultUser: {
             const auto& accs = m_sys.accounts();
@@ -2674,6 +2779,23 @@ void ChrysalisApp::handleSettingsInput(const NavDirs& nav, float dt) {
             m_audio.play(m_cfg.oledIdleDim ? SoundId::ToggleOn : SoundId::ToggleOff);
             triggerHapticTick(0.06f, 12);
             m_cfg.save();
+            return;
+        case SetId::Docked1080p:
+            m_cfg.docked1080p = !m_cfg.docked1080p;
+            m_audio.play(m_cfg.docked1080p ? SoundId::ToggleOn : SoundId::ToggleOff);
+            triggerHapticTick(0.06f, 12);
+            m_cfg.save();
+            syncDockedPresentation();
+            invalidateSettingsRowsCache();
+            if (m_cfg.docked1080p && !app().gpu().is1080pCapable()) {
+                showToast("Native 1080p Docked enabled — activates on next menu load", 2.8f);
+            } else if (!m_cfg.docked1080p) {
+                showToast("Docked 1080p disabled (running at 720p)", 2.2f);
+            } else if (app().gpu().is1080pActive()) {
+                showToast("Switched live to Native 1080p Docked!", 2.2f);
+            } else {
+                showToast("Native 1080p ready — activates automatically when docked", 2.4f);
+            }
             return;
         case SetId::BurnIn: {
             // V1-H25: PreventsScreenBurnIn is bit 3 (0x8) in SetSysTvSettings.flags!
@@ -3522,8 +3644,8 @@ void ChrysalisApp::renderSettingsDrawer(nxui::Renderer& ren) {
                             {descCard.x + 24.f, descCard.center().y}, pal.accentMint, 19.f);
     if (n > 0 && m_settingsCursor >= 0 && m_settingsCursor < n) {
         const auto& cur = rows[m_settingsCursor];
-        std::string descTxt = cur.description && cur.description[0]
-            ? std::string(cur.description)
+        std::string descTxt = !cur.description.empty()
+            ? cur.description
             : (cur.label + " (" + cur.value + ")");
         if (searching) {
             descTxt = std::string("[") + kTabs[cur.tabIndex].name + "]  " + descTxt;
@@ -3761,7 +3883,9 @@ enum class ManageAct {
     MoveIcon,
     MoveStorage,
     RenameTitle,
+    ChangeConsole,
     AssignFolder,
+    ToggleLock,
     ToggleHide,
     RefreshArt,
     ClearArt,
@@ -3837,9 +3961,19 @@ std::vector<ManageRow> buildManageRows(
     opts.push_back({ManageAct::RenameTitle, "Rename Title",
                     cfg.customNames.count(ent.key) ? ("Custom: " + dispTitle) : "Set custom display title",
                     draw::icon::kEdit, false, false});
+    opts.push_back({ManageAct::ChangeConsole, "Change Console / Platform",
+                    "Current: " + ent.platform + "   •   Auto-creates console folder & logo",
+                    draw::icon::kRetro, false, false});
     opts.push_back({ManageAct::AssignFolder, "Assign to Custom Folder",
                     "Organize into your custom Chrysalis folders",
                     draw::icon::kMoveFolder, false, false});
+
+    const bool locked = cfg.isLocked(ent.key);
+    opts.push_back({ManageAct::ToggleLock,
+                    locked ? "Unlock Game (Remove from Vault)" : "Lock Game in Vault (PIN)",
+                    locked ? "Restore back onto Home & console folders"
+                           : "Move into your PIN-protected Locked Games folder",
+                    draw::icon::kLock, false, false});
 
     const bool hidden = cfg.isHidden(ent.key);
     opts.push_back({ManageAct::ToggleHide,
@@ -4047,8 +4181,14 @@ void ChrysalisApp::handleDetailsManageInput(const NavDirs& nav, const LibraryEnt
             }, true);
             m_kbdText = dispTitle;
             break;
+        case ManageAct::ChangeConsole:
+            openConsolePickerForEntry(snap->key, dispTitle);
+            break;
         case ManageAct::AssignFolder:
             openFolderPickerForEntry(snap->key, dispTitle);
+            break;
+        case ManageAct::ToggleLock:
+            requestToggleLockForEntry(snap->key, dispTitle);
             break;
         case ManageAct::ToggleHide:
             m_cfg.toggleHidden(snap->key);
@@ -4272,6 +4412,14 @@ void ChrysalisApp::renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect&
                 ren.drawText(noneLbl, {rr.right() - nsz.x - 18.f, rr.center().y - nsz.y * 0.5f},
                              &m_fonts.small, foc ? pal.accentMint : pal.textMuted);
             }
+        } else if (opts[i].act == ManageAct::ChangeConsole) {
+            const std::string pLbl = draw::ellipsize(ent.platform, m_fonts.micro, 148.f);
+            const nxui::Vec2 psz = m_fonts.micro.measure(pLbl);
+            const nxui::Rect pill{rr.right() - psz.x - 32.f, rr.center().y - 12.f, psz.x + 20.f, 24.f};
+            ren.drawRoundedRect(pill, foc ? pal.accentMint.withAlpha(0.24f) : pal.cardSubtle, 12.f);
+            ren.drawRoundedRectOutline(pill, foc ? pal.accentMint : pal.cardDivider, 12.f, 1.1f);
+            ren.drawText(pLbl, {pill.x + 10.f, pill.center().y - psz.y * 0.5f - 0.5f},
+                         &m_fonts.micro, foc ? pal.accentMint : pal.textSecondary);
         }
         y += rowH;
     }

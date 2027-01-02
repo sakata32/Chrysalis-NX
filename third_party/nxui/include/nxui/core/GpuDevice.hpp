@@ -163,6 +163,15 @@ public:
     int  width()  const { return FB_WIDTH; }
     int  height() const { return FB_HEIGHT; }
 
+    // Native 1080p Docked Mode (nwindowSetCrop dynamic presentation — 0 swapchain teardown, 0% handheld impact!)
+    static void setDocked1080pAllowed(bool allow) { s_docked1080pAllowed = allow; }
+    static bool docked1080pAllowed() { return s_docked1080pAllowed; }
+    bool setDockedPresentation(bool docked);
+    int  physWidth()     const { return m_physW; }
+    int  physHeight()    const { return m_physH; }
+    bool is1080pCapable() const { return m_allocW > FB_WIDTH && m_allocH > FB_HEIGHT; }
+    bool is1080pActive()  const { return m_physW > FB_WIDTH && m_physH > FB_HEIGHT; }
+
 #ifdef NXUI_BACKEND_DEKO3D
     // deko3d-specific accessors
     dk::Device   device()  const { return m_dev; }
@@ -450,6 +459,11 @@ private:
 #endif
     bool m_frameActive = false;
     int m_slot = -1;
+    int m_allocW = FB_WIDTH;
+    int m_allocH = FB_HEIGHT;
+    int m_physW  = FB_WIDTH;
+    int m_physH  = FB_HEIGHT;
+    static inline bool s_docked1080pAllowed = true;
 };
 
 } // namespace nxui

@@ -350,8 +350,8 @@ void Renderer::beginFrame() {
     cmd.bindRenderTargets(&colorTarget, &dsTarget);
 
     cmd.setViewports(0, DkViewport{0.f, 0.f,
-        (float)m_gpu.width(), (float)m_gpu.height(), 0.f, 1.f});
-    cmd.setScissors(0, DkScissor{0, 0, (uint32_t)m_gpu.width(), (uint32_t)m_gpu.height()});
+        (float)m_gpu.physWidth(), (float)m_gpu.physHeight(), 0.f, 1.f});
+    cmd.setScissors(0, DkScissor{0, 0, (uint32_t)m_gpu.physWidth(), (uint32_t)m_gpu.physHeight()});
 
     cmd.clearColor(0, DkColorMask_RGBA, 0.05f, 0.08f, 0.15f, 1.f);
     cmd.clearDepthStencil(false, 0.f, 0xFF, 0);
@@ -520,13 +520,21 @@ void Renderer::restoreRenderTarget() {
     cmd.bindRenderTargets(&colorTarget, &dsTarget);
 
     cmd.setViewports(0, DkViewport{0.f, 0.f,
-        (float)m_gpu.width(), (float)m_gpu.height(), 0.f, 1.f});
+        (float)m_gpu.physWidth(), (float)m_gpu.physHeight(), 0.f, 1.f});
     if (m_clipStack.empty()) {
-        cmd.setScissors(0, DkScissor{0, 0, (uint32_t)m_gpu.width(), (uint32_t)m_gpu.height()});
+        cmd.setScissors(0, DkScissor{0, 0, (uint32_t)m_gpu.physWidth(), (uint32_t)m_gpu.physHeight()});
     } else {
         const Rect fb = layoutClipToFramebuffer(m_clipStack.back());
-        cmd.setScissors(0, DkScissor{(uint32_t)std::max(0.f, fb.x), (uint32_t)std::max(0.f, fb.y),
-                                     (uint32_t)std::max(0.f, fb.width), (uint32_t)std::max(0.f, fb.height)});
+        const float sx = static_cast<float>(m_gpu.physWidth()) / static_cast<float>(m_gpu.width());
+        const float sy = static_cast<float>(m_gpu.physHeight()) / static_cast<float>(m_gpu.height());
+        const float maxW = static_cast<float>(m_gpu.physWidth());
+        const float maxH = static_cast<float>(m_gpu.physHeight());
+        const float x0 = std::clamp(std::floor(fb.x * sx), 0.f, maxW);
+        const float y0 = std::clamp(std::floor(fb.y * sy), 0.f, maxH);
+        const float x1 = std::clamp(std::ceil((fb.x + fb.width) * sx), x0, maxW);
+        const float y1 = std::clamp(std::ceil((fb.y + fb.height) * sy), y0, maxH);
+        cmd.setScissors(0, DkScissor{static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+                                     static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)});
     }
 
     cmd.bindUniformBuffer(DkStage_Vertex, 0, m_gpu.vsUboGpuAddr(slot), GpuDevice::VS_UBO_SIZE);
@@ -552,8 +560,8 @@ void Renderer::captureToOffscreen(bool reuseIfValid) {
         0,
         0,
         0,
-        (uint32_t)m_gpu.width(),
-        (uint32_t)m_gpu.height(),
+        (uint32_t)m_gpu.physWidth(),
+        (uint32_t)m_gpu.physHeight(),
         1,
     };
     DkImageRect dstRect{
@@ -564,7 +572,7 @@ void Renderer::captureToOffscreen(bool reuseIfValid) {
         (uint32_t)m_gpu.height() / 2,
         1,
     };
-    cmd.blitImage(src, srcRect, dst, dstRect, 0);
+    cmd.blitImage(src, srcRect, dst, dstRect, DkBlitFlag_FilterLinear);
 
     // Barrier: ensure the blit completes before subsequent reads of offscreen 0
     cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image);
@@ -1118,9 +1126,17 @@ void Renderer::pushClipRect(const Rect& r) {
     }
     m_clipStack.push_back(clip);
     const Rect fb = layoutClipToFramebuffer(clip);
+    const float sx = static_cast<float>(m_gpu.physWidth()) / static_cast<float>(m_gpu.width());
+    const float sy = static_cast<float>(m_gpu.physHeight()) / static_cast<float>(m_gpu.height());
+    const float maxW = static_cast<float>(m_gpu.physWidth());
+    const float maxH = static_cast<float>(m_gpu.physHeight());
+    const float x0 = std::clamp(std::floor(fb.x * sx), 0.f, maxW);
+    const float y0 = std::clamp(std::floor(fb.y * sy), 0.f, maxH);
+    const float x1 = std::clamp(std::ceil((fb.x + fb.width) * sx), x0, maxW);
+    const float y1 = std::clamp(std::ceil((fb.y + fb.height) * sy), y0, maxH);
     m_gpu.cmdBuf().setScissors(0, DkScissor{
-        (uint32_t)std::max(0.f, fb.x), (uint32_t)std::max(0.f, fb.y),
-        (uint32_t)std::max(0.f, fb.width), (uint32_t)std::max(0.f, fb.height)});
+        static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+        static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)});
 }
 
 void Renderer::popClipRect() {
@@ -1128,12 +1144,20 @@ void Renderer::popClipRect() {
     if (!m_clipStack.empty()) m_clipStack.pop_back();
     if (m_clipStack.empty()) {
         m_gpu.cmdBuf().setScissors(0, DkScissor{
-            0, 0, (uint32_t)m_gpu.width(), (uint32_t)m_gpu.height()});
+            0, 0, (uint32_t)m_gpu.physWidth(), (uint32_t)m_gpu.physHeight()});
     } else {
         const Rect fb = layoutClipToFramebuffer(m_clipStack.back());
+        const float sx = static_cast<float>(m_gpu.physWidth()) / static_cast<float>(m_gpu.width());
+        const float sy = static_cast<float>(m_gpu.physHeight()) / static_cast<float>(m_gpu.height());
+        const float maxW = static_cast<float>(m_gpu.physWidth());
+        const float maxH = static_cast<float>(m_gpu.physHeight());
+        const float x0 = std::clamp(std::floor(fb.x * sx), 0.f, maxW);
+        const float y0 = std::clamp(std::floor(fb.y * sy), 0.f, maxH);
+        const float x1 = std::clamp(std::ceil((fb.x + fb.width) * sx), x0, maxW);
+        const float y1 = std::clamp(std::ceil((fb.y + fb.height) * sy), y0, maxH);
         m_gpu.cmdBuf().setScissors(0, DkScissor{
-            (uint32_t)std::max(0.f, fb.x), (uint32_t)std::max(0.f, fb.y),
-            (uint32_t)std::max(0.f, fb.width), (uint32_t)std::max(0.f, fb.height)});
+            static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+            static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)});
     }
 }
 

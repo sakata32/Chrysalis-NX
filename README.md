@@ -49,6 +49,7 @@
 - **4 Live-Switchable Layouts (`X` anytime):** **Hero + Shelf** (1 or 2 rows), **Full Squircle Grid** (4–7 column live zoom), **Cinema Cover Flow** (2:3 box art), and **PlayStation Top**.
 - **Themes & Icon Reordering:** **Light**, **Dark**, **Frosted Glass**, Auto Day/Night, custom SD Theme Packs, adaptive per-game accent glow, and drag/controller tile reordering.
 - **36-Platform HD Logos & Custom Covers:** Switch between *Compact Emblems*, *Full-Color HD*, *Minimal White*, or *Classic Text* logos, pick **Folder Cover Icons** independently (2×2 live game peek or console logos), and toggle between **New Glossy** and **Classic Old** bottom dock icons.
+- **Native 1080p Docked Mode:** Automatic live `1920×1080` docked rendering with `1.5×` crisp font rasterization (while keeping `720p` handheld with zero FPS impact, toggleable live in *Display & TV*).
 - **Native Console Polish:** Official Switch firmware button glyphs, live Joy-Con/Pro controller color indicators, GameCard inserted/ejected badges, 3DS-style new-install gift wrap, OLED idle dimming, and tactile HD Rumble haptics.
 
 ### Setup, Dock & Audio
@@ -58,12 +59,12 @@
 
 ### Artwork, Retro ROMs & Media
 - **Zero-Key Instant Art + SteamGridDB v2:** Automatic out-of-the-box heroes, logos, and box art with no API key required — plus optional SteamGridDB integration (auto-imports existing CardsNX / HeliumNX / SwitchU keys), a **5-Part Artwork Studio** (*Hero / Logo / Tile Cover / Box Art / Local SD*), and `Y` *Wrong Game? Search*.
-- **Switch, Homebrew & Tico ROMs:** Auto-discovers Switch titles, `.nro` homebrew, and **Tico** retro ROMs (PS2, PSP, 3DS, DS, GBA, SNES, N64, PS1, GameCube/Wii & more) with Full-RAM launching, active playtime tracking, and optional ROMs on HOME + *Last Played*.
-- **Snapshots, Achievements & Stats:** Full-screen screenshot viewer, hardware-accelerated FFmpeg video player, per-game **RetroAchievements**, and a 7-day **Activity Log** & **Most Played** breakdown.
+- **Switch, Homebrew & Tico ROMs:** Auto-discovers Switch titles, `.nro` homebrew, and **Tico** retro ROMs (PS2, PSP, 3DS, DS, GBA, SNES, N64, PS1, GameCube/Wii & more) with Full-RAM launching, active playtime tracking, optional ROMs on HOME + *Last Played*, and **Change Console / Platform** (reassign any title across 36 consoles and auto-create its branded console folder).
+- **Snapshots, Achievements & Stats:** Full-screen screenshot viewer, hardware-accelerated FFmpeg video player, read-only **TrophyNX** integration for Switch game trophies, per-game **RetroAchievements** for retro ROMs, and a 7-day **Activity Log** & **Most Played** breakdown.
 
 ### Music, Social & Power-User Tools
 - **YouTube Music & Spotify Connect:** Built-in free **YouTube Music** background streaming (Speed Dial, queue, offline downloads) with a 1-tap switcher to **Spotify Connect Remote** *(playback controls require Spotify Premium)*.
-- **Integrated Discord Client:** Optional Social Drawer (`L`) for DMs, servers, channels, and QR login, plus opt-in Rich Presence (disabled by default).
+- **Integrated Discord Client & PIN Privacy:** Optional Social Drawer (`L`) for DMs, servers, channels, and QR login, opt-in Rich Presence (disabled by default), an optional **Discord 4-Digit PIN Lock** (masks HOME notification previews & auto-relocks), and a PIN-protected **Locked Games Vault** folder to keep selected games private across HOME, Search, folders, and Pick for Me.
 - **Quick Controls (`R`) & Game Actions (`-`):** Instant glass drawer for brightness, decoupled BGM/music volumes, Wi-Fi/BT Audio, live SoC temperature, 32-band FFT visualizer, and power options — plus per-game status tags (*Playing / Backlog / Beaten / 100% / Dropped*), favorites, and folder management.
 - **Maintenance & Companion Tools:** **QR Phone-to-Switch LAN Companion** (paste API keys, upload art, browse captures), **Pick for Me** backlog roulette, **Sysmodules Manager**, **HB App Store `.nro` Updater**, **USB MTP**, **Config Backup & Restore**, and **1-tap GitHub OTA Updates**.
 
@@ -126,7 +127,7 @@ cd Chrysalis-NX
 podman run --rm -v "$PWD":/work:Z -w /work ghcr.io/autorunhq/switch-dev:2026.10.05 ./build.sh
 
 # Package drop-in SD card release ZIP (dist/Chrysalis-NX-vX.Y.Z.zip):
-./scripts/package_release.sh 2.3.1
+./scripts/package_release.sh 2.4.0
 ```
 
 ---

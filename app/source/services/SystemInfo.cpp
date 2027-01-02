@@ -1,6 +1,7 @@
 #include "services/SystemInfo.hpp"
 #include "services/DaemonBridge.hpp"
 #include "core/ClockWrap.hpp"
+#include "core/DisplayFit.hpp"
 #include "core/ImageUtil.hpp"
 #include "core/WorkerAffinity.hpp"
 #include <nlohmann/json.hpp>
@@ -416,7 +417,7 @@ void SystemInfo::update(float dt, bool use24Hour, bool wantThermal) {
     m_telemetryTimer += dt;
     if (m_telemetryTimer >= 3.0f) {
         m_telemetryTimer = 0.f;
-        m_status.isDocked = (appletGetOperationMode() == AppletOperationMode_Console);
+        m_status.isDocked = (chrysalis::display::cachedLiveOperationMode() == static_cast<int>(AppletOperationMode_Console));
         if (wantThermal) {
             pollTelemetry();
         }
@@ -462,7 +463,7 @@ void SystemInfo::pollSocTempScoped() {
 }
 
 void SystemInfo::pollTelemetry() {
-    m_status.isDocked = (appletGetOperationMode() == AppletOperationMode_Console);
+    m_status.isDocked = (chrysalis::display::cachedLiveOperationMode() == static_cast<int>(AppletOperationMode_Console));
 
     // GPU clock speed in MHz via clkrst (read-only, strictly scoped open-query-close;
     // SoC/PCB temperature is polled exclusively on m_pdmThread via pollSocTempScoped()).

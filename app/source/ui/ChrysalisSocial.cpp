@@ -284,16 +284,31 @@ void ChrysalisApp::refreshSocialCaches() {
 }
 
 void ChrysalisApp::openSocialDrawer(bool jumpToAlert) {
+    if (m_cfg.hasDiscordPinLock()) {
+        openDiscordPinModal(DiscordPinMode::Unlock, jumpToAlert);
+        return;
+    }
+    openSocialDrawerUnlocked(jumpToAlert);
+}
+
+void ChrysalisApp::openSocialDrawerUnlocked(bool jumpToAlert) {
     m_socialOpen = true;
+    // Nudge slide immediately above render threshold so unlocking via PIN renders on Frame 0!
+    if (m_socialSlide < 0.05f) m_socialSlide = 0.05f;
+    if (!m_chatOpen) m_socialFocus = 0;
     m_socialQrModal = false;
     m_quickReplyOpen = false;
     m_social.refreshNow();
     m_cachedSocialSnap = m_social.snapshot();
     m_socialSnapTimer = 0.f;
+    m_cachedSocialUiVer = ~0ULL;
     if (!m_discord.started()) {
         m_discord.activate();
+    } else if (m_discord.state() == DiscordService::State::Failed) {
+        m_discord.retry();
     }
     refreshSocialCaches();
+    app().requestRedraw();
     if (jumpToAlert && m_discordAlert.channelId != 0) {
         m_discordAlertTimer = 0.f;
         m_socialTab = (m_discordAlert.guildId != 0) ? 1 : 0;
@@ -305,6 +320,445 @@ void ChrysalisApp::openSocialDrawer(bool jumpToAlert) {
         return;
     }
     m_audio.play(SoundId::OpenModal);
+}
+
+void ChrysalisApp::openDiscordPinModal(DiscordPinMode mode, bool jumpToAlert) {
+    if (mode == DiscordPinMode::Unlock) {
+        // Ensure a closing Discord drawer never lingers visibly behind the PIN prompt
+        m_socialOpen = false;
+        m_socialSlide = 0.f;
+        m_chatOpen = false;
+        m_chatSlide = 0.f;
+        m_socialFocus = 0;
+    }
+    if (mode != DiscordPinMode::VaultSetNew && mode != DiscordPinMode::VaultConfirmNew) {
+        m_pinPendingLockKey.clear();
+        m_pinPendingLockTitle.clear();
+    }
+    m_discordPinOpen = true;
+    m_discordPinMode = mode;
+    m_discordPinJumpAlert = jumpToAlert;
+    m_discordPinDigits.clear();
+    m_discordPinFirstEntry.clear();
+    m_discordPinError.clear();
+    m_discordPinCursor = 0;
+    m_discordPinShake = 0.f;
+    for (auto& r : m_discordPinKeyRects) r = {};
+    m_audio.play(SoundId::OpenModal);
+    triggerHapticTick(0.05f, 10);
+    app().requestRedraw();
+}
+
+void ChrysalisApp::handleDiscordPinInput(const NavDirs& nav, float dt) {
+    (void)dt;
+    auto& in = app().input();
+
+    if (in.isDown(nxui::Button::B) ||
+        (m_discordPinMode == DiscordPinMode::Unlock && in.isDown(nxui::Button::L))) {
+        m_discordPinOpen = false;
+        m_discordPinDigits.clear();
+        m_discordPinFirstEntry.clear();
+        m_discordPinError.clear();
+        m_pinPendingLockKey.clear();
+        m_pinPendingLockTitle.clear();
+        m_audio.play(SoundId::Back);
+        app().requestRedraw();
+        return;
+    }
+
+    auto triggerWrongPin = [&](const char* msg) {
+        m_discordPinDigits.clear();
+        m_discordPinError = msg ? msg : "Incorrect PIN";
+        m_discordPinShake = 0.42f;
+        m_audio.play(SoundId::Back);
+        triggerHapticTick(0.11f, 22);
+        app().requestRedraw();
+    };
+
+    auto submitPin = [&]() {
+        if (m_discordPinDigits.size() != 4u) return;
+        const std::string entered = m_discordPinDigits;
+        switch (m_discordPinMode) {
+            case DiscordPinMode::Unlock:
+                if (m_cfg.verifyDiscordPin(entered)) {
+                    const bool jump = m_discordPinJumpAlert;
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinError.clear();
+                    triggerHapticTick(0.07f, 14);
+                    openSocialDrawerUnlocked(jump);
+                } else {
+                    triggerWrongPin("Incorrect PIN — try again");
+                }
+                break;
+            case DiscordPinMode::SetNew:
+                m_discordPinFirstEntry = entered;
+                m_discordPinDigits.clear();
+                m_discordPinError.clear();
+                m_discordPinMode = DiscordPinMode::ConfirmNew;
+                m_audio.play(SoundId::Select);
+                triggerHapticTick(0.05f, 10);
+                break;
+            case DiscordPinMode::ConfirmNew:
+                if (entered == m_discordPinFirstEntry) {
+                    const bool wasEnabled = m_cfg.hasDiscordPinLock();
+                    m_cfg.discordPinHash = Config::hashDiscordPin(entered);
+                    m_cfg.discordPinEnabled = true;
+                    m_cfg.save();
+                    invalidateSettingsRowsCache();
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinError.clear();
+                    m_audio.play(SoundId::ToggleOn);
+                    triggerHapticTick(0.08f, 16);
+                    showToast(wasEnabled ? "Discord PIN updated!" : "Discord PIN Lock enabled!", 2.4f);
+                } else {
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinMode = DiscordPinMode::SetNew;
+                    triggerWrongPin("PINs did not match — enter new PIN again");
+                }
+                break;
+            case DiscordPinMode::Disable:
+                if (m_cfg.verifyDiscordPin(entered)) {
+                    m_cfg.discordPinEnabled = false;
+                    m_cfg.discordPinHash.clear();
+                    m_cfg.save();
+                    invalidateSettingsRowsCache();
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinError.clear();
+                    m_audio.play(SoundId::ToggleOff);
+                    triggerHapticTick(0.07f, 14);
+                    showToast("Discord PIN Lock disabled", 2.2f);
+                } else {
+                    triggerWrongPin("Incorrect current PIN");
+                }
+                break;
+            case DiscordPinMode::ChangeOld:
+                if (m_cfg.verifyDiscordPin(entered)) {
+                    m_discordPinDigits.clear();
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinError.clear();
+                    m_discordPinMode = DiscordPinMode::SetNew;
+                    m_audio.play(SoundId::Select);
+                    triggerHapticTick(0.06f, 12);
+                } else {
+                    triggerWrongPin("Incorrect current PIN");
+                }
+                break;
+            case DiscordPinMode::VaultUnlock:
+                if (m_cfg.verifyVaultPin(entered)) {
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinError.clear();
+                    triggerHapticTick(0.07f, 14);
+                    openVaultFolderUnlocked();
+                } else {
+                    triggerWrongPin("Incorrect Vault PIN — try again");
+                }
+                break;
+            case DiscordPinMode::VaultSetNew:
+                m_discordPinFirstEntry = entered;
+                m_discordPinDigits.clear();
+                m_discordPinError.clear();
+                m_discordPinMode = DiscordPinMode::VaultConfirmNew;
+                m_audio.play(SoundId::Select);
+                triggerHapticTick(0.05f, 10);
+                break;
+            case DiscordPinMode::VaultConfirmNew:
+                if (entered == m_discordPinFirstEntry) {
+                    const bool wasEnabled = m_cfg.hasVaultPin();
+                    m_cfg.lockedFolderPinHash = Config::hashVaultPin(entered);
+                    const std::string lockKey = m_pinPendingLockKey;
+                    const std::string lockTitle = m_pinPendingLockTitle;
+                    m_pinPendingLockKey.clear();
+                    m_pinPendingLockTitle.clear();
+                    if (!lockKey.empty()) {
+                        m_cfg.setLocked(lockKey, true);
+                        if (m_screen == ActiveScreen::GameDetails) {
+                            m_screen = ActiveScreen::Home;
+                            m_cachedSoftInfoKey.clear();
+                        }
+                    } else {
+                        m_cfg.save();
+                    }
+                    invalidateSettingsRowsCache();
+                    rebuildVisibleList(false);
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinError.clear();
+                    m_audio.play(SoundId::ToggleOn);
+                    triggerHapticTick(0.08f, 16);
+                    if (!lockKey.empty()) {
+                        showToast("Vault PIN set & locked " + (lockTitle.empty() ? "game" : lockTitle) + "!", 2.6f);
+                    } else {
+                        showToast(wasEnabled ? "Locked Games PIN updated!" : "Locked Games PIN enabled!", 2.4f);
+                    }
+                } else {
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinMode = DiscordPinMode::VaultSetNew;
+                    triggerWrongPin("PINs did not match — enter new PIN again");
+                }
+                break;
+            case DiscordPinMode::VaultDisable:
+                if (m_cfg.verifyVaultPin(entered)) {
+                    m_cfg.lockedFolderPinHash.clear();
+                    m_cfg.lockedKeys.clear();
+                    m_cfg.lockedSet.clear();
+                    m_cfg.save();
+                    if (m_activeFolder == "locked") {
+                        m_activeFolder.clear();
+                        if (m_screen == ActiveScreen::GameDetails) {
+                            m_screen = ActiveScreen::Home;
+                            m_cachedSoftInfoKey.clear();
+                        }
+                    }
+                    invalidateSettingsRowsCache();
+                    rebuildVisibleList(false);
+                    m_discordPinOpen = false;
+                    m_discordPinDigits.clear();
+                    m_discordPinError.clear();
+                    m_audio.play(SoundId::ToggleOff);
+                    triggerHapticTick(0.07f, 14);
+                    showToast("Vault PIN removed & all games unlocked", 2.4f);
+                } else {
+                    triggerWrongPin("Incorrect current Vault PIN");
+                }
+                break;
+            case DiscordPinMode::VaultChangeOld:
+                if (m_cfg.verifyVaultPin(entered)) {
+                    m_discordPinDigits.clear();
+                    m_discordPinFirstEntry.clear();
+                    m_discordPinError.clear();
+                    m_pinPendingLockKey.clear();
+                    m_pinPendingLockTitle.clear();
+                    m_discordPinMode = DiscordPinMode::VaultSetNew;
+                    m_audio.play(SoundId::Select);
+                    triggerHapticTick(0.06f, 12);
+                } else {
+                    triggerWrongPin("Incorrect current Vault PIN");
+                }
+                break;
+        }
+        app().requestRedraw();
+    };
+
+    auto pressKey = [&](int keyIdx) {
+        if (keyIdx < 0 || keyIdx >= 12) return;
+        m_discordPinError.clear();
+        if (keyIdx == 9) { // Clear
+            if (!m_discordPinDigits.empty()) {
+                m_discordPinDigits.clear();
+                m_audio.play(SoundId::Back);
+            }
+            return;
+        }
+        if (keyIdx == 11) { // Backspace
+            if (!m_discordPinDigits.empty()) {
+                m_discordPinDigits.pop_back();
+                m_audio.play(SoundId::Back);
+            }
+            return;
+        }
+        const char ch = (keyIdx == 10) ? '0' : static_cast<char>('1' + keyIdx);
+        if (m_discordPinDigits.size() < 4u) {
+            m_discordPinDigits.push_back(ch);
+            m_audio.play(SoundId::Move);
+            triggerHapticTick(0.04f, 8);
+            if (m_discordPinDigits.size() == 4u) {
+                submitPin();
+            }
+        }
+    };
+
+    // Touch keypad + tap-outside-to-close
+    if (in.touchUp() && in.touchDuration() < 0.35f) {
+        const float tx = in.touchX(), ty = in.touchY();
+        if (m_discordPinCardRect.width > 1.f && !m_discordPinCardRect.contains(tx, ty)) {
+            m_discordPinOpen = false;
+            m_discordPinDigits.clear();
+            m_discordPinFirstEntry.clear();
+            m_discordPinError.clear();
+            m_pinPendingLockKey.clear();
+            m_pinPendingLockTitle.clear();
+            m_audio.play(SoundId::Back);
+            app().requestRedraw();
+            return;
+        }
+        for (int i = 0; i < 12; ++i) {
+            if (m_discordPinKeyRects[i].width > 1.f && m_discordPinKeyRects[i].contains(tx, ty)) {
+                m_discordPinCursor = i;
+                pressKey(i);
+                return;
+            }
+        }
+    }
+
+    if (in.isDown(nxui::Button::Y)) {
+        pressKey(11);
+        return;
+    }
+
+    // 3x4 keypad navigation
+    int row = m_discordPinCursor / 3;
+    int col = m_discordPinCursor % 3;
+    if (nav.left)       { col = (col + 2) % 3; m_audio.play(SoundId::Move); }
+    else if (nav.right) { col = (col + 1) % 3; m_audio.play(SoundId::Move); }
+    if (nav.up)         { row = (row + 3) % 4; m_audio.play(SoundId::Move); }
+    else if (nav.down)  { row = (row + 1) % 4; m_audio.play(SoundId::Move); }
+    m_discordPinCursor = row * 3 + col;
+
+    if (in.isDown(nxui::Button::A)) {
+        pressKey(m_discordPinCursor);
+    }
+}
+
+void ChrysalisApp::renderDiscordPinModal(nxui::Renderer& ren) {
+    const auto& pal = m_theme.palette();
+    ren.drawRect({0.f, 0.f, kScreenW, kScreenH}, nxui::Color(0.f, 0.f, 0.f, 0.72f));
+
+    const float shakeDx = (m_discordPinShake > 0.f)
+        ? (std::sin(m_discordPinShake * 52.f) * 10.f * (m_discordPinShake / 0.42f))
+        : 0.f;
+    const float cardW = 424.f, cardH = 492.f;
+    const nxui::Rect card{(kScreenW - cardW) * 0.5f + shakeDx, (kScreenH - cardH) * 0.5f, cardW, cardH};
+    m_discordPinCardRect = card;
+
+    const bool isVault = (m_discordPinMode == DiscordPinMode::VaultUnlock ||
+                          m_discordPinMode == DiscordPinMode::VaultSetNew ||
+                          m_discordPinMode == DiscordPinMode::VaultConfirmNew ||
+                          m_discordPinMode == DiscordPinMode::VaultDisable ||
+                          m_discordPinMode == DiscordPinMode::VaultChangeOld);
+    const nxui::Color pinAccent = isVault ? nxui::Color(0xF5B041FFu) : nxui::Color(0x5865F2FFu);
+    const nxui::Color errCol(0xFF5A6EFFu);
+
+    draw::drawShadow(ren, card, 26.f, 0.44f);
+    ren.drawRoundedRect(card, pal.cardBg, 26.f);
+    ren.drawRoundedRectOutline(card, m_discordPinError.empty() ? pinAccent.withAlpha(0.85f) : errCol, 26.f, 1.8f);
+
+    // Top Lock Emblem (Blurple for Discord, Warm Gold for Locked Games Vault)
+    const nxui::Vec2 lc{card.center().x, card.y + 42.f};
+    ren.drawCircle(lc, 22.f, pinAccent.withAlpha(pal.isDark ? 0.28f : 0.18f));
+    draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kLock, lc, pinAccent, 24.f);
+
+    const char* title = "Discord Locked";
+    const char* sub = "Enter your 4-digit PIN to open Discord";
+    switch (m_discordPinMode) {
+        case DiscordPinMode::Unlock:
+            title = "Discord Locked";
+            sub   = "Enter your 4-digit PIN to open Discord";
+            break;
+        case DiscordPinMode::SetNew:
+            title = "Set Discord PIN";
+            sub   = "Choose a 4-digit PIN to lock Discord";
+            break;
+        case DiscordPinMode::ConfirmNew:
+            title = "Confirm Discord PIN";
+            sub   = "Re-enter your 4-digit PIN to confirm";
+            break;
+        case DiscordPinMode::Disable:
+            title = "Disable Discord PIN";
+            sub   = "Enter your current 4-digit PIN to turn off";
+            break;
+        case DiscordPinMode::ChangeOld:
+            title = "Change Discord PIN";
+            sub   = "Enter your current 4-digit PIN first";
+            break;
+        case DiscordPinMode::VaultUnlock:
+            title = "Locked Games";
+            sub   = "Enter your 4-digit PIN to open Locked Games";
+            break;
+        case DiscordPinMode::VaultSetNew:
+            title = "Set Locked Games PIN";
+            sub   = m_pinPendingLockKey.empty()
+                  ? "Choose a 4-digit PIN for Locked Games"
+                  : "Set a 4-digit PIN to lock this game";
+            break;
+        case DiscordPinMode::VaultConfirmNew:
+            title = "Confirm Vault PIN";
+            sub   = "Re-enter your 4-digit PIN to confirm";
+            break;
+        case DiscordPinMode::VaultDisable:
+            title = "Remove Vault PIN";
+            sub   = "Enter current PIN (unlocks all locked games)";
+            break;
+        case DiscordPinMode::VaultChangeOld:
+            title = "Change Vault PIN";
+            sub   = "Enter your current 4-digit Vault PIN first";
+            break;
+    }
+
+    const nxui::Vec2 tsz = m_fonts.heading.measure(title);
+    ren.drawText(title, {card.center().x - tsz.x * 0.5f, card.y + 72.f}, &m_fonts.heading, pal.textPrimary);
+    const nxui::Vec2 ssz = m_fonts.small.measure(sub);
+    ren.drawText(sub, {card.center().x - ssz.x * 0.5f, card.y + 100.f}, &m_fonts.small, pal.textSecondary);
+
+    // 4 Glowing PIN Dots
+    constexpr float kDotSpacing = 38.f;
+    const float dotStartX = card.center().x - kDotSpacing * 1.5f;
+    const float dotY = card.y + 144.f;
+    for (int d = 0; d < 4; ++d) {
+        const nxui::Vec2 dc{dotStartX + static_cast<float>(d) * kDotSpacing, dotY};
+        const bool filled = (static_cast<int>(m_discordPinDigits.size()) > d);
+        if (filled) {
+            ren.drawCircle(dc, 10.f, pinAccent);
+        } else {
+            ren.drawCircle(dc, 10.f, m_discordPinError.empty() ? pal.cardSubtle : errCol.withAlpha(0.18f));
+            ren.drawRoundedRectOutline({dc.x - 10.f, dc.y - 10.f, 20.f, 20.f},
+                                       m_discordPinError.empty() ? pal.cardDivider : errCol, 10.f, 1.5f);
+        }
+    }
+
+    if (!m_discordPinError.empty()) {
+        const std::string errFit = draw::ellipsize(m_discordPinError, m_fonts.micro, cardW - 44.f);
+        const nxui::Vec2 esz = m_fonts.micro.measure(errFit);
+        ren.drawText(errFit, {card.center().x - esz.x * 0.5f, card.y + 164.f}, &m_fonts.micro, errCol);
+    }
+
+    // 3x4 Tactile Numeric Keypad
+    static constexpr const char* kKeyLabels[12] = {
+        "1", "2", "3",
+        "4", "5", "6",
+        "7", "8", "9",
+        "Clear", "0", "Del"
+    };
+    constexpr float kKeyW = 104.f;
+    constexpr float kKeyH = 52.f;
+    constexpr float kGapX = 12.f;
+    constexpr float kGapY = 10.f;
+    const float gridW = kKeyW * 3.f + kGapX * 2.f;
+    const float gx0 = card.center().x - gridW * 0.5f;
+    const float gy0 = card.y + 190.f;
+
+    for (int i = 0; i < 12; ++i) {
+        const int r = i / 3;
+        const int c = i % 3;
+        const nxui::Rect kr{gx0 + static_cast<float>(c) * (kKeyW + kGapX),
+                            gy0 + static_cast<float>(r) * (kKeyH + kGapY),
+                            kKeyW, kKeyH};
+        m_discordPinKeyRects[i] = kr;
+        const bool foc = (i == m_discordPinCursor);
+        const bool isAction = (i == 9 || i == 11);
+
+        ren.drawRoundedRect(kr, foc ? pinAccent : (isAction ? pal.cardSubtle : pal.surfacePill), 14.f);
+        ren.drawRoundedRectOutline(kr, foc ? nxui::Color::white().withAlpha(0.75f) : pal.cardDivider,
+                                   14.f, foc ? 2.0f : 1.f);
+        nxui::Font& kf = isAction ? m_fonts.small : m_fonts.heading;
+        const nxui::Vec2 ksz = kf.measure(kKeyLabels[i]);
+        const nxui::Color focTxt = isVault ? nxui::Color(0x16120AFFu) : nxui::Color::white();
+        ren.drawText(kKeyLabels[i], {kr.center().x - ksz.x * 0.5f, kr.center().y - ksz.y * 0.5f - 0.5f},
+                     &kf, foc ? focTxt : (isAction ? pal.textSecondary : pal.textPrimary));
+    }
+
+    // Bottom quick controls strip
+    const float hy = card.bottom() - 40.f;
+    float hx = card.x + 56.f;
+    float hw = 0.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "A", "Enter",  &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "Y", "Delete", &hw); hx += hw + 10.f;
+    draw::drawButtonHintPill(ren, m_fonts.small, pal, hx, hy, "B", "Cancel");
 }
 
 void ChrysalisApp::openDiscordChat(Snowflake channelId, const std::string& title,
@@ -1215,23 +1669,32 @@ void ChrysalisApp::renderDiscordAlertBanner(nxui::Renderer& ren) {
     ren.drawRoundedRect(r, pal.cardBg.withAlpha(0.96f * alpha), 22.f);
     ren.drawRoundedRectOutline(r, nxui::Color(0x5865F2FFu).withAlpha(0.85f * alpha), 22.f, 1.8f);
 
+    const bool pinLocked = m_cfg.hasDiscordPinLock();
     const nxui::Rect av{r.x + 12.f, r.center().y - 21.f, 42.f, 42.f};
-    if (const auto* tex = m_social.getAvatarTexture(m_discordAlert.avatarUrl)) {
-        draw::drawTextureCoverRounded(ren, tex, av, 21.f);
+    if (!pinLocked) {
+        if (const auto* tex = m_social.getAvatarTexture(m_discordAlert.avatarUrl)) {
+            draw::drawTextureCoverRounded(ren, tex, av, 21.f);
+        } else {
+            ren.drawCircle(av.center(), 21.f, nxui::Color(0x5865F2FFu).withAlpha(alpha));
+            draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kChat, av.center(),
+                                    nxui::Color::white().withAlpha(alpha), 20.f);
+        }
     } else {
         ren.drawCircle(av.center(), 21.f, nxui::Color(0x5865F2FFu).withAlpha(alpha));
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kChat, av.center(),
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kLock, av.center(),
                                 nxui::Color::white().withAlpha(alpha), 20.f);
     }
 
-    ren.drawText(draw::ellipsize(m_discordAlert.title, m_fonts.small, w - 156.f),
+    const std::string alertTitle = pinLocked ? "Discord (Locked)" : m_discordAlert.title;
+    const std::string alertBody  = pinLocked ? "New message — press L and enter PIN" : m_discordAlert.text;
+    ren.drawText(draw::ellipsize(alertTitle, m_fonts.small, w - 156.f),
                  {av.right() + 12.f, r.y + 11.f}, &m_fonts.small, pal.textPrimary.withAlpha(alpha));
-    ren.drawText(draw::ellipsize(m_discordAlert.text, m_fonts.small, w - 156.f),
+    ren.drawText(draw::ellipsize(alertBody, m_fonts.small, w - 156.f),
                  {av.right() + 12.f, r.y + 33.f}, &m_fonts.small, pal.textSecondary.withAlpha(alpha));
 
     const nxui::Rect replyPill{r.right() - 88.f, r.center().y - 15.f, 76.f, 30.f};
     ren.drawRoundedRect(replyPill, pal.badgeTrophy.withAlpha(0.92f * alpha), 15.f);
-    ren.drawText("L Reply", {replyPill.x + 12.f, replyPill.center().y - 8.5f},
+    ren.drawText(pinLocked ? "L Unlock" : "L Reply", {replyPill.x + (pinLocked ? 8.f : 12.f), replyPill.center().y - 8.5f},
                  &m_fonts.micro, nxui::Color::white().withAlpha(alpha));
 }
 

@@ -1429,19 +1429,33 @@ void ChrysalisApp::renderSetupWizardModal(nxui::Renderer& ren) {
                          &m_fonts.micro, pal.accentMint);
         }
 
-        // Custom Background Music notice card so users know where to drop their own BGM tracks!
-        const nxui::Rect musicCard{sx, tipCard.bottom() + 10.f, cw * 2.f + cgap, 58.f};
+        // Side-by-side pro-tip cards: Custom Background Music + Integrated TrophyNX & RetroAchievements!
+        const float tipRowY = tipCard.bottom() + 10.f;
+        const nxui::Rect musicCard{sx, tipRowY, cw, 58.f};
         ren.drawRoundedRect(musicCard, pal.surfacePill, 15.f);
         ren.drawRoundedRectOutline(musicCard, pal.cardDivider, 15.f, 1.1f);
-        const nxui::Vec2 mc{musicCard.x + 30.f, musicCard.center().y};
-        ren.drawCircle(mc, 18.f, pal.accentMint.withAlpha(pal.isDark ? 0.24f : 0.16f));
-        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic, mc, pal.accentMint, 20.f);
+        const nxui::Vec2 mc{musicCard.x + 28.f, musicCard.center().y};
+        ren.drawCircle(mc, 17.f, pal.accentMint.withAlpha(pal.isDark ? 0.24f : 0.16f));
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kMusic, mc, pal.accentMint, 19.f);
         ren.drawText("Add Your Own Background Music",
-                     {musicCard.x + 58.f, musicCard.y + 9.f}, &m_fonts.small, pal.textPrimary);
+                     {musicCard.x + 54.f, musicCard.y + 9.f}, &m_fonts.small, pal.textPrimary);
         const std::string musicTip = draw::ellipsize(
-            "Drop .mp3, .ogg, .flac, or .wav files in  sdmc:/switch/ChrysalisNX/music/  to play custom HOME BGM.",
-            m_fonts.micro, musicCard.width - 74.f);
-        ren.drawText(musicTip, {musicCard.x + 58.f, musicCard.y + 32.f}, &m_fonts.micro, pal.textSecondary);
+            "Drop .mp3/.ogg/.flac/.wav in sdmc:/switch/ChrysalisNX/music/",
+            m_fonts.micro, musicCard.width - 68.f);
+        ren.drawText(musicTip, {musicCard.x + 54.f, musicCard.y + 32.f}, &m_fonts.micro, pal.textSecondary);
+
+        const nxui::Rect trophyCard{sx + cw + cgap, tipRowY, cw, 58.f};
+        ren.drawRoundedRect(trophyCard, pal.surfacePill, 15.f);
+        ren.drawRoundedRectOutline(trophyCard, pal.cardDivider, 15.f, 1.1f);
+        const nxui::Vec2 tc{trophyCard.x + 28.f, trophyCard.center().y};
+        ren.drawCircle(tc, 17.f, pal.badgeTrophy.withAlpha(pal.isDark ? 0.24f : 0.16f));
+        draw::drawGlyphCentered(ren, m_fonts.icons, draw::icon::kTrophy, tc, pal.badgeTrophy, 19.f);
+        ren.drawText("TrophyNX & RetroAchievements",
+                     {trophyCard.x + 54.f, trophyCard.y + 9.f}, &m_fonts.small, pal.textPrimary);
+        const std::string trophyTip = draw::ellipsize(
+            "Switch trophies sync from TrophyNX; retro ROMs use RetroAchievements.",
+            m_fonts.micro, trophyCard.width - 68.f);
+        ren.drawText(trophyTip, {trophyCard.x + 54.f, trophyCard.y + 32.f}, &m_fonts.micro, pal.textSecondary);
 
         // Big glowing Start Chrysalis CTA
         const nxui::Rect cta{card.center().x - 160.f, card.bottom() - 74.f, 320.f, 52.f};

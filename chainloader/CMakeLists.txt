@@ -18,7 +18,7 @@ set(NRO  "${CMAKE_CURRENT_BINARY_DIR}/chainloader.nro")
 
 add_custom_command(
     OUTPUT ${NACP}
-    COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis Chainloader" "Chrysalis-NX" "2.3.1" ${NACP}
+    COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Chrysalis Chainloader" "Chrysalis-NX" "2.4.0" ${NACP}
 )
 add_custom_command(
     OUTPUT ${NRO}

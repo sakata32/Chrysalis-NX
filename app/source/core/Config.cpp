@@ -239,9 +239,97 @@ void Config::rebuildLookupSets() {
     hiddenSet.reserve(hiddenKeys.size());
     for (const auto& k : hiddenKeys) hiddenSet.insert(k);
 
+    lockedSet.clear();
+    lockedSet.reserve(lockedKeys.size());
+    for (const auto& k : lockedKeys) lockedSet.insert(k);
+
     seenGiftSet.clear();
     seenGiftSet.reserve(seenGiftKeys.size());
     for (const auto& k : seenGiftKeys) seenGiftSet.insert(k);
+}
+
+std::string Config::getConsoleOverride(const std::string& key) const {
+    auto it = consoleOverrides.find(key);
+    return (it != consoleOverrides.end()) ? it->second : std::string{};
+}
+
+void Config::setConsoleOverride(const std::string& key, const std::string& slug) {
+    if (key.empty()) return;
+    std::string norm = slug;
+    for (char& ch : norm) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (norm.empty()) {
+        consoleOverrides.erase(key);
+    } else {
+        consoleOverrides[key] = std::move(norm);
+    }
+    save();
+}
+
+std::string Config::hashDiscordPin(const std::string& pin) {
+    // Salted 64-bit FNV-1a + splitmix64 avalanche (never writes plaintext PIN to disk)
+    uint64_t h = 0xCBF29CE484222325ULL;
+    static constexpr const char kSalt[] = "ChrysalisNX::DiscordPin::v1#";
+    for (const char* p = kSalt; *p; ++p) {
+        h ^= static_cast<uint8_t>(*p);
+        h *= 0x100000001B3ULL;
+    }
+    for (unsigned char c : pin) {
+        h ^= c;
+        h *= 0x100000001B3ULL;
+    }
+    h += 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h ^= (h >> 31);
+    char buf[24]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+std::string Config::hashVaultPin(const std::string& pin) {
+    // Dedicated salt for the Locked Games Vault PIN (independent from Discord PIN)
+    uint64_t h = 0xCBF29CE484222325ULL;
+    static constexpr const char kSalt[] = "ChrysalisNX::VaultPin::v1#";
+    for (const char* p = kSalt; *p; ++p) {
+        h ^= static_cast<uint8_t>(*p);
+        h *= 0x100000001B3ULL;
+    }
+    for (unsigned char c : pin) {
+        h ^= c;
+        h *= 0x100000001B3ULL;
+    }
+    h += 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h ^= (h >> 31);
+    char buf[24]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+bool Config::peekDocked1080p() {
+    auto tryRead = [](const std::string& path, bool& outVal) -> bool {
+        std::ifstream ifs(path);
+        if (!ifs.is_open()) return false;
+        try {
+            nlohmann::json j = nlohmann::json::parse(ifs, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return false;
+            auto it = j.find("docked_1080p");
+            if (it != j.end() && it->is_boolean()) {
+                outVal = it->get<bool>();
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    bool val = true;
+    if (!tryRead(kConfigPath, val)) {
+        tryRead(std::string(kConfigPath) + ".bak", val);
+    }
+    return val;
 }
 
 void Config::load() {
@@ -318,6 +406,7 @@ void Config::load() {
             out.showFftVisualizer    = readBool(j, "show_fft_visualizer", out.showFftVisualizer);
             out.zeroKeyArtFallback   = readBool(j, "zero_key_art_fallback", out.zeroKeyArtFallback);
             out.oledIdleDim          = readBool(j, "oled_idle_dim", out.oledIdleDim);
+            out.docked1080p          = readBool(j, "docked_1080p", out.docked1080p);
             out.mediaVolume          = std::clamp(readFloat(j, "media_volume", out.mediaVolume), 0.f, 1.f);
             out.customLockWallpaper  = readString(j, "custom_lock_wallpaper", out.customLockWallpaper);
             out.returnAnimStyle      = std::clamp(readInt(j, "return_anim_style", out.returnAnimStyle), 0, 2);
@@ -372,6 +461,9 @@ void Config::load() {
             out.raApiKey             = readString(j, "ra_api_key", out.raApiKey);
             out.defaultUserUidHex    = readString(j, "default_user_uid", out.defaultUserUidHex);
             out.discordRpcEnabled    = readBool(j, "discord_rpc_enabled", out.discordRpcEnabled);
+            out.discordPinEnabled    = readBool(j, "discord_pin_enabled", out.discordPinEnabled);
+            out.discordPinHash       = readString(j, "discord_pin_hash", out.discordPinHash);
+            out.lockedFolderPinHash  = readString(j, "locked_folder_pin_hash", out.lockedFolderPinHash);
             out.discordCompanionUrl  = readString(j, "discord_companion_url", out.discordCompanionUrl);
             out.discordWebhookUrl    = readString(j, "discord_webhook_url", out.discordWebhookUrl);
             out.discordBotToken      = readString(j, "discord_bot_token", out.discordBotToken);
@@ -396,11 +488,30 @@ void Config::load() {
                     }
                 }
             }
+            if (auto it = j.find("locked_keys"); it != j.end() && it->is_array()) {
+                for (const auto& item : *it) {
+                    if (item.is_string()) {
+                        std::string s = item.get<std::string>();
+                        if (!s.empty()) out.lockedKeys.push_back(std::move(s));
+                    }
+                }
+            }
             if (auto it = j.find("custom_names"); it != j.end() && it->is_object()) {
                 for (const auto& [k, v] : it->items()) {
                     if (v.is_string()) {
                         std::string s = v.get<std::string>();
                         if (!s.empty()) out.customNames[k] = std::move(s);
+                    }
+                }
+            }
+            if (auto it = j.find("console_overrides"); it != j.end() && it->is_object()) {
+                for (const auto& [k, v] : it->items()) {
+                    if (v.is_string()) {
+                        std::string s = v.get<std::string>();
+                        for (char& ch : s) {
+                            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                        }
+                        if (!s.empty()) out.consoleOverrides[k] = std::move(s);
                     }
                 }
             }
@@ -639,6 +750,7 @@ static std::string serializeConfigJson(const Config& self) {
     j["show_fft_visualizer"]      = self.showFftVisualizer;
     j["zero_key_art_fallback"]    = self.zeroKeyArtFallback;
     j["oled_idle_dim"]            = self.oledIdleDim;
+    j["docked_1080p"]             = self.docked1080p;
     j["media_volume"]             = self.mediaVolume;
     j["custom_lock_wallpaper"]    = self.customLockWallpaper;
     j["return_anim_style"]        = self.returnAnimStyle;
@@ -676,6 +788,9 @@ static std::string serializeConfigJson(const Config& self) {
     j["ra_api_key"]               = self.raApiKey;
     j["default_user_uid"]         = self.defaultUserUidHex;
     j["discord_rpc_enabled"]      = self.discordRpcEnabled;
+    j["discord_pin_enabled"]      = self.discordPinEnabled;
+    j["discord_pin_hash"]         = self.discordPinHash;
+    j["locked_folder_pin_hash"]   = self.lockedFolderPinHash;
     j["discord_companion_url"]    = self.discordCompanionUrl;
     j["discord_webhook_url"]      = self.discordWebhookUrl;
     j["discord_bot_token"]        = self.discordBotToken;
@@ -689,7 +804,9 @@ static std::string serializeConfigJson(const Config& self) {
     }
     j["favorites"]      = favs;
     j["hidden_keys"]    = self.hiddenKeys;
+    j["locked_keys"]    = self.lockedKeys;
     j["custom_names"]   = self.customNames;
+    j["console_overrides"] = self.consoleOverrides;
     j["seen_gift_keys"] = self.seenGiftKeys;
 
     nlohmann::json cfArr = nlohmann::json::array();
@@ -800,6 +917,35 @@ void Config::toggleHidden(const std::string& key) {
         hiddenKeys.push_back(key);
         hiddenSet.insert(key);
     }
+    save();
+}
+
+bool Config::isLocked(const std::string& key) const {
+    return lockedSet.find(key) != lockedSet.end();
+}
+
+void Config::setLocked(const std::string& key, bool locked) {
+    if (key.empty()) return;
+    auto it = std::find(lockedKeys.begin(), lockedKeys.end(), key);
+    if (locked) {
+        if (it == lockedKeys.end()) {
+            lockedKeys.push_back(key);
+            lockedSet.insert(key);
+            save();
+        }
+    } else {
+        if (it != lockedKeys.end()) {
+            lockedKeys.erase(it);
+            lockedSet.erase(key);
+            save();
+        }
+    }
+}
+
+void Config::clearAllLocked() {
+    if (lockedKeys.empty() && lockedSet.empty()) return;
+    lockedKeys.clear();
+    lockedSet.clear();
     save();
 }
 

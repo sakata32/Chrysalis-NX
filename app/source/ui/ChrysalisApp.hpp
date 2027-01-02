@@ -10,6 +10,7 @@
 #include "services/LibraryManager.hpp"
 #include "services/MtpService.hpp"
 #include "services/RetroAchievementsClient.hpp"
+#include "services/TrophyNxService.hpp"
 #include "services/SocialClient.hpp"
 #include "services/SpotifyService.hpp"
 #include "services/SteamGridDbClient.hpp"
@@ -92,6 +93,9 @@ struct SystemSettingsCache {
     std::string nickname = "Nintendo Switch";
     std::string serialPrefix = "";
     bool docked = false;
+    bool docked1080pCapable = false;
+    bool docked1080pActive = false;
+    int  heapMiB = 0;
 
     // Controllers & Sensors
     std::string controllerSummary = "Handheld";
@@ -185,6 +189,7 @@ private:
     void handleArtPickerInput(const NavDirs& nav);
     void handleHeroCropInput(const NavDirs& nav, float dt);
     void handleFolderPickerInput(const NavDirs& nav);
+    void handleConsolePickerInput(const NavDirs& nav);
     void handleSnapshotsVideoInput(float dt);
 
     // v2.0 Overlay & Drawer input handlers
@@ -233,6 +238,8 @@ private:
     void openArtStudioModal(const ArtRequest& req, int initialTab = 0);
     void openHeroCropEditor(const std::string& key, const std::string& title);
     void openFolderPickerForEntry(const std::string& key, const std::string& title);
+    void openConsolePickerForEntry(const std::string& key, const std::string& title);
+    void applyConsoleOverrideForEntry(const std::string& key, const std::string& slug);
 
     // v2.0 Overlay openers & shared helpers (ChrysalisApp.cpp + ChrysalisModals.cpp)
     void openQuickDrawer();
@@ -288,9 +295,31 @@ private:
     void wakeFromSleepState();
     void refreshSocialCaches();
     void refreshDetailsRaCache(const LibraryEntry* sel);
+    void refreshDetailsTrophyCache(const LibraryEntry* sel);
+    void launchTrophyNxApp();
+    void syncDockedPresentation(int operationMode = -1);
     void updateAutoDayNightTheme();
 
     void openSocialDrawer(bool jumpToAlert = false);
+    void openSocialDrawerUnlocked(bool jumpToAlert = false);
+    void openVaultFolderUnlocked();
+    void requestToggleLockForEntry(const std::string& key, const std::string& dispTitle);
+    void relockVaultIfOpen();
+    enum class DiscordPinMode : int {
+        Unlock = 0,
+        SetNew,
+        ConfirmNew,
+        Disable,
+        ChangeOld,
+        VaultUnlock,
+        VaultSetNew,
+        VaultConfirmNew,
+        VaultDisable,
+        VaultChangeOld,
+    };
+    void openDiscordPinModal(DiscordPinMode mode, bool jumpToAlert = false);
+    void handleDiscordPinInput(const NavDirs& nav, float dt);
+    void renderDiscordPinModal(nxui::Renderer& ren);
     void openMusicOverlay(int forcedService = -1);
     void openDiscordChat(Snowflake channelId, const std::string& title,
                          const std::string& avatarUrl, const std::string& subtitle);
@@ -327,6 +356,7 @@ private:
     void renderGameDetails(nxui::Renderer& ren);
     void renderDetailsInfoTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
     void renderDetailsAchievementsTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
+    void renderDetailsTrophyNxTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
     void renderDetailsActivityTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
     void renderDetailsManageTab(nxui::Renderer& ren, const nxui::Rect& card, const LibraryEntry& ent);
     void renderSnapshots(nxui::Renderer& ren);
@@ -347,6 +377,7 @@ private:
     void renderArtPickerModal(nxui::Renderer& ren);
     void renderHeroCropModal(nxui::Renderer& ren);
     void renderFolderPickerModal(nxui::Renderer& ren);
+    void renderConsolePickerModal(nxui::Renderer& ren);
 
     // v2.0 Overlay & Drawer renderers
     void renderQuickDrawer(nxui::Renderer& ren);
@@ -381,6 +412,7 @@ private:
     MtpService              m_mtp;
     SteamGridDbClient       m_sgdb;
     RetroAchievementsClient m_ra;
+    TrophyNxService         m_trophy;
     SocialClient            m_social;
     DiscordService          m_discord;
     YtMusicService          m_ytMusic;
@@ -527,6 +559,15 @@ private:
     std::string             m_folderPickerTitle;
     nxui::Rect              m_folderPickerRects[10]{};
 
+    // Change Console / Platform picker modal (auto-creates branded console folder!)
+    bool                    m_consolePickerOpen = false;
+    int                     m_consolePickerCursor = 0;
+    int                     m_consolePickerScroll = 0;
+    std::string             m_consolePickerKey;
+    std::string             m_consolePickerTitle;
+    nxui::Rect              m_consolePickerCardRect{};
+    nxui::Rect              m_consolePickerItemRects[12]{};
+
     // v2.0 R-Button Quick Control Center Slide-Out Drawer state
     float                   m_quickDrawerSlide = 0.f;
     int                     m_quickDrawerCursor = 0;
@@ -545,7 +586,7 @@ private:
     std::string             m_quickActKey;
     nxui::Rect              m_quickActAnchorRect{};
     nxui::Rect              m_quickActCardRect{};
-    nxui::Rect              m_quickActRowRects[8]{};
+    nxui::Rect              m_quickActRowRects[10]{};
 
     // v2.0 QR Phone Companion Modal state
     int                     m_companionCursor = 0;
@@ -712,8 +753,13 @@ private:
     uint32_t                m_cachedSelLaunches = 0;
     uint64_t                m_cachedStatsRev = ~0ULL;
     uint64_t                m_cachedPillRaRev = ~0ULL;
+    uint64_t                m_cachedPillTrophyRev = ~0ULL;
+    std::string             m_lastTrophyAccountHex;
+    int                     m_lastOpMode = -1;
+    float                   m_opModePollTimer = 0.f;
 
     uint64_t                m_cachedDcStoreVer = ~0ULL;
+    DiscordService::State   m_cachedDcState = DiscordService::State::SignedOut;
     bool                    m_cachedDcOnline = false;
     int                     m_cachedDcFriends = 0;
     int                     m_cachedDcUnread = 0;
@@ -731,6 +777,8 @@ private:
     bool                    m_detailsGlobalActivity = false;
     bool                    m_detailsGlobalRa = false;
     int                     m_globalRaGameIdx = 0;
+    bool                    m_detailsGlobalTrophy = false;
+    int                     m_globalTrophyGameIdx = 0;
     float                   m_detailsFade = 0.f;
 
     // Snapshots gallery state
@@ -776,6 +824,18 @@ private:
     RaGameProgress          m_cachedDetailsRaProg;
     int                     m_cachedGlobalRaIdx = -1;
     RaGameProgress          m_cachedGlobalRaProg;
+
+    // Cached Details TrophyNX progress for Switch titles (zero per-frame locks!)
+    uint64_t                m_cachedDetailsTrophyTid = 0;
+    uint64_t                m_cachedDetailsTrophyRev = ~0ULL;
+    bool                    m_cachedDetailsTrophyFound = false;
+    TrophyGameProgress      m_cachedDetailsTrophyProg{};
+    uint64_t                m_cachedGlobalTrophyRev = ~0ULL;
+    int                     m_cachedGlobalTrophyIdx = -1;
+    int                     m_cachedGlobalTrophyCount = 0;
+    TrophyGameProgress      m_cachedGlobalTrophyProg{};
+    nxui::Rect              m_trophyLaunchBtnRect{};
+    nxui::Rect              m_trophyGlobalBtnRect{};
     int                     m_cachedGlobalRaCount = 0;
 
     // Cached Discord UI lists + QR matrix (H9: zero 7,200 IPCs/sec or 60 FPS QR encode!)
@@ -931,6 +991,20 @@ private:
     DiscordService::Alert   m_discordAlert;
     float                   m_discordAlertTimer = 0.f;
     nxui::Rect              m_discordAlertRect;
+
+    // Optional 4-Digit PIN Lock Modal (shared cleanly by Discord Lock & Locked Games Vault)
+    bool                    m_discordPinOpen = false;
+    DiscordPinMode          m_discordPinMode = DiscordPinMode::Unlock;
+    bool                    m_discordPinJumpAlert = false;
+    std::string             m_discordPinDigits;
+    std::string             m_discordPinFirstEntry;
+    std::string             m_discordPinError;
+    std::string             m_pinPendingLockKey;   // Auto-locks this game right after setting first Vault PIN
+    std::string             m_pinPendingLockTitle;
+    int                     m_discordPinCursor = 0; // 0..11 (3x4 keypad)
+    float                   m_discordPinShake = 0.f;
+    nxui::Rect              m_discordPinKeyRects[12]{};
+    nxui::Rect              m_discordPinCardRect{};
 
     // Toast notification & Cozy Boot/Wake Greeting pill
     std::string             m_toastMsg;

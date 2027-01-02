@@ -723,6 +723,9 @@ void drawBrandedFolderPill(nxui::Renderer& ren, const std::string& folderId,
     } else if (folderId == "hidden") {
         fallbackGlyph = icon::kHide;
         accent = pal.textSecondary;
+    } else if (folderId == "locked") {
+        fallbackGlyph = icon::kLock;
+        accent = nxui::Color(0xF5B041FFu);
     }
 
     const nxui::Texture* logoAtlas = nullptr;
@@ -1273,6 +1276,38 @@ float drawPlatformStatPill(nxui::Renderer& ren, float x, float y, float height,
     return w;
 }
 
+bool drawPlatformLogoContain(nxui::Renderer& ren, const nxui::Rect& bounds,
+                             const std::string& platformTag, bool isHomebrew, bool isRetro) {
+    if (bounds.width <= 1.f || bounds.height <= 1.f) return false;
+    const PlatformBadgeStyle st = resolvePlatformBadge(platformTag, isHomebrew, isRetro);
+    if (st.logoId == PlatformLogoId::None) return false;
+
+    const nxui::Texture* logoAtlas = nullptr;
+    // Prefer white Switch logo on red pill and full-color HD logos for all other consoles
+    const int primaryAtlas = (st.logoId == PlatformLogoId::Switch) ? 2 : 1;
+    const PlatformBadgeSprite* sp = spriteForAtlas(st.logoId, primaryAtlas, logoAtlas);
+    if (!sp) sp = spriteForAtlas(st.logoId, 1, logoAtlas);
+    if (!sp) sp = spriteForAtlas(st.logoId, 2, logoAtlas);
+    if (!sp) sp = spriteForAtlas(st.logoId, 0, logoAtlas);
+    if (!sp || !logoAtlas || !logoAtlas->valid() || sp->w == 0 || sp->h == 0) return false;
+
+    const float sc = std::min(bounds.width / static_cast<float>(sp->w),
+                              bounds.height / static_cast<float>(sp->h));
+    const float dw = static_cast<float>(sp->w) * sc;
+    const float dh = static_cast<float>(sp->h) * sc;
+    const nxui::Rect src{
+        static_cast<float>(sp->x), static_cast<float>(sp->y),
+        static_cast<float>(sp->w), static_cast<float>(sp->h)
+    };
+    const nxui::Rect dst{
+        std::round(bounds.center().x - dw * 0.5f),
+        std::round(bounds.center().y - dh * 0.5f),
+        dw, dh
+    };
+    ren.drawTextureSub(logoAtlas, src, dst, nxui::Color::white());
+    return true;
+}
+
 float measureGameStatusStatPill(uint8_t status, ChrysalisFonts& fonts) {
     const char* label = nullptr;
     switch (status) {
@@ -1680,8 +1715,8 @@ void drawChrysalisGameTile(nxui::Renderer& ren, const nxui::Rect& r,
     // Optional iiSU corner platform micro-badge (non-overlapping with GameCard icon)
     if (showPlatformBadge) {
         const float px = entry.isGameCard ? (inner.x + 31.f) : (inner.x + 6.f);
-        const bool isHb = (entry.kind == EntryKind::HomebrewNro);
-        const bool isRetro = (entry.kind == EntryKind::TicoRom);
+        const bool isRetro = !entry.ticoSystem.empty();
+        const bool isHb = !isRetro && (entry.platform == "Homebrew" || (!entry.hasConsoleOverride && entry.kind == EntryKind::HomebrewNro));
         const std::string& tag = !entry.ticoSystem.empty() ? entry.ticoSystem : entry.platform;
         drawPlatformMicroBadge(ren, fonts.micro, px, inner.y + 6.f, tag, isHb, isRetro);
     }

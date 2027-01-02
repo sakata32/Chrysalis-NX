@@ -3,6 +3,7 @@
 #include "core/DisplayFit.hpp"
 #include "ui/ChrysalisApp.hpp"
 #include <nxui/Application.hpp>
+#include <nxui/core/GpuDevice.hpp>
 #include <nxui/core/Renderer.hpp>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
@@ -20,6 +21,7 @@
 namespace {
 std::atomic<bool> g_lingeringNet{false};
 std::atomic<bool> g_pendingRebootAfterExit{false};
+std::atomic<int> g_liveOpMode{-1};
 #ifdef CHRYSALIS_QLAUNCH
 u64 g_managedLayerId = 0;
 int g_lastOpMode = -1;
@@ -65,7 +67,42 @@ bool setTvUnderscanAndApply(uint32_t underscan) {
     return true;
 }
 
+int queryLiveOperationMode() {
+    Service* csg = appletGetServiceSession_CommonStateGetter();
+    if (csg && serviceIsActive(csg)) {
+        u8 mode = 0;
+        if (R_SUCCEEDED(serviceDispatchOut(csg, 5, mode))) {
+            const int resolved = (mode == static_cast<u8>(AppletOperationMode_Console))
+                ? static_cast<int>(AppletOperationMode_Console)
+                : static_cast<int>(AppletOperationMode_Handheld);
+            g_liveOpMode.store(resolved, std::memory_order_release);
+            return resolved;
+        }
+    }
+    const int cached = g_liveOpMode.load(std::memory_order_acquire);
+    if (cached >= 0) return cached;
+    return static_cast<int>(appletGetOperationMode());
+}
+
+void setLiveOperationMode(int operationMode) {
+    if (operationMode >= 0) {
+        const int resolved = (operationMode == static_cast<int>(AppletOperationMode_Console))
+            ? static_cast<int>(AppletOperationMode_Console)
+            : static_cast<int>(AppletOperationMode_Handheld);
+        g_liveOpMode.store(resolved, std::memory_order_release);
+    }
+}
+
+int cachedLiveOperationMode() {
+    const int cached = g_liveOpMode.load(std::memory_order_acquire);
+    if (cached >= 0) return cached;
+    return static_cast<int>(appletGetOperationMode());
+}
+
 bool applyScreenFit(int operationMode) {
+    if (operationMode >= 0) {
+        setLiveOperationMode(operationMode);
+    }
 #ifdef CHRYSALIS_QLAUNCH
     if (g_managedLayerId == 0) return false;
     ViLayer layer{};
@@ -73,7 +110,7 @@ bool applyScreenFit(int operationMode) {
     layer.layer_id = g_managedLayerId;
 
     int resolved = operationMode;
-    if (resolved < 0) resolved = static_cast<int>(appletGetOperationMode());
+    if (resolved < 0) resolved = queryLiveOperationMode();
     if (resolved == g_lastOpMode) return true;
 
     if (resolved != static_cast<int>(AppletOperationMode_Console)) {
@@ -372,6 +409,7 @@ int main(int argc, char** argv) {
     TTF_Init();
 
     nxui::Renderer::setShaderBasePath(chrysalis::assetPath("shaders/"));
+    nxui::GpuDevice::setDocked1080pAllowed(chrysalis::Config::peekDocked1080p());
 
     {
         nxui::Application app;

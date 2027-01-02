@@ -533,11 +533,6 @@ std::string findCustomArtIconByKeyStat(const std::string& key, struct stat& outS
     return firstExistingStat(cands, outSt);
 }
 
-std::string findCustomArtIconByKey(const std::string& key) {
-    struct stat st{};
-    return findCustomArtIconByKeyStat(key, st);
-}
-
 std::string findSwitchCustomIconStat(uint64_t titleId, const std::string& alreadyCheckedCaDir,
                                      struct stat& outSt) {
     if (titleId == 0) return {};
@@ -788,8 +783,9 @@ bool matchesKnownForwarderAlias(const std::string& nroNorm, const std::string& t
 } // namespace
 
 bool LibraryManager::isRetroOrPort(const LibraryEntry& e) {
-    if (e.kind == EntryKind::TicoRom) return true;
     if (e.kind == EntryKind::Folder) return false;
+    if (e.hasConsoleOverride) return !e.ticoSystem.empty();
+    if (e.kind == EntryKind::TicoRom) return true;
 
     // Exact platform/system tag check (never matches retail "Switch" titles)
     if (!e.ticoSystem.empty()) return true;
@@ -1231,6 +1227,104 @@ void LibraryManager::scanTicoRoms(std::vector<std::unique_ptr<LibraryEntry>>& ou
     }
 }
 
+const std::vector<ConsoleOption>& LibraryManager::allConsoleOptions() {
+    static const std::vector<ConsoleOption> kOpts = {
+        // Core Switch & Homebrew
+        {"switch",          "Nintendo Switch",  "NS",               0xE6303EFFu, 0xB8202EFFu, false},
+        {"homebrew",        "Homebrew",         "Homebrew",         0x2CE0A6FFu, 0x16B882FFu, false},
+        // Nintendo Handhelds & Consoles
+        {"3ds",             "Nintendo 3DS",     "3ds",              0xFF6C62FFu, 0xE03C46FFu, true},
+        {"nds",             "Nintendo DS",      "nds",              0xFF6B8BFFu, 0xE2456EFFu, true},
+        {"gba",             "Game Boy Advance", "gba",              0x7A68F8FFu, 0x5846DCFFu, true},
+        {"gbc",             "Game Boy Color",   "gbc",              0xFFB940FFu, 0xDF8818FFu, true},
+        {"gb",              "Game Boy",         "gb",               0x727E94FFu, 0x4E5A70FFu, true},
+        {"wii",             "Nintendo Wii",     "wii",              0x58C6F8FFu, 0x329ED8FFu, true},
+        {"gc",              "GameCube",         "gc",               0x7E5CEEFFu, 0x5B39CCFFu, true},
+        {"n64",             "Nintendo 64",      "n64",              0x36D98BFFu, 0x1BAE68FFu, true},
+        {"snes",            "Super Nintendo",   "snes",             0x9B72F8FFu, 0x744CD8FFu, true},
+        {"nes",             "NES",              "nes",              0xF05E68FFu, 0xC93844FFu, true},
+        {"virtualboy",      "Virtual Boy",      "virtualboy",       0xE83846FFu, 0xB81E2AFFu, true},
+        // PlayStation
+        {"ps2",             "PlayStation 2",    "ps2",              0x3D6CF8FFu, 0x2246C4FFu, true},
+        {"psp",             "PSP",              "psp",              0x4BA6F8FFu, 0x2A7CE2FFu, true},
+        {"psx",             "PlayStation",      "psx",              0x667892FFu, 0x45566EFFu, true},
+        // Sega
+        {"dc",              "Dreamcast",        "dc",               0xFF9F48FFu, 0xEE7220FFu, true},
+        {"saturn",          "Sega Saturn",      "saturn",           0x487AE0FFu, 0x2856B4FFu, true},
+        {"genesis",         "Sega Genesis",     "genesis",          0x4A72C8FFu, 0x2A4E9EFFu, true},
+        {"md",              "Mega Drive",       "md",               0x4A72C8FFu, 0x2A4E9EFFu, true},
+        {"mastersystem",    "Master System",    "mastersystem",     0x4870C2FFu, 0x2A4C96FFu, true},
+        {"segacd",          "Sega CD",          "segacd",           0x5274A4FFu, 0x32507CFFu, true},
+        {"sega32x",         "Sega 32X",         "sega32x",          0x567AB8FFu, 0x36548CFFu, true},
+        {"gamegear",        "Game Gear",        "gamegear",         0x3C86E4FFu, 0x2060B8FFu, true},
+        {"sg-1000",         "SG-1000",          "sg-1000",          0x4C7CC0FFu, 0x2E5A98FFu, true},
+        {"naomi",           "Sega NAOMI",       "naomi",            0xF27638FFu, 0xCE5218FFu, true},
+        {"atomiswave",      "Atomiswave",       "atomiswave",       0x36B086FFu, 0x1E8260FFu, true},
+        // Arcade & Classics
+        {"neogeo",          "Neo Geo",          "neogeo",           0xE6B236FFu, 0xBC8A18FFu, true},
+        {"arcade",          "Arcade",           "arcade",           0xF0A032FFu, 0xCC7A14FFu, true},
+        {"fbneo",           "FinalBurn Neo",    "fbneo",            0xF29434FFu, 0xCC6E14FFu, true},
+        {"pcengine",        "PC Engine",        "pcengine",         0xE85446FFu, 0xBC3226FFu, true},
+        {"atari2600",       "Atari 2600",       "atari2600",        0xE64C42FFu, 0xB82C24FFu, true},
+        {"wonderswan",      "WonderSwan",       "wonderswan",       0xE8587AFFu, 0xBE3454FFu, true},
+        {"wonderswancolor", "WonderSwan Color", "wonderswancolor",  0xE8587AFFu, 0xBE3454FFu, true},
+        {"msx",             "MSX",              "msx",              0x5888D8FFu, 0x3662AEFFu, true},
+        {"colecovision",    "ColecoVision",     "colecovision",     0xE25448FFu, 0xB43026FFu, true},
+    };
+    return kOpts;
+}
+
+const ConsoleOption* LibraryManager::findConsoleOption(const std::string& slug) {
+    if (slug.empty()) return nullptr;
+    const std::string low = toLowerStr(slug);
+    for (const auto& opt : allConsoleOptions()) {
+        if (low == opt.slug) return &opt;
+    }
+    return nullptr;
+}
+
+bool LibraryManager::hasFolderId(const std::string& folderId) const {
+    for (const auto& f : m_folders) {
+        if (f && f->folderId == folderId) return true;
+    }
+    return false;
+}
+
+void LibraryManager::applyConsoleOverrides(const Config& cfg) {
+    m_consoleOverrides = cfg.consoleOverrides;
+    for (auto& e : m_items) {
+        if (!e || e->kind == EntryKind::Folder) continue;
+        if (e->origPlatform.empty()) {
+            e->origPlatform = e->platform;
+            e->origTicoSystem = e->ticoSystem;
+        }
+        auto it = m_consoleOverrides.find(e->key);
+        if (it == m_consoleOverrides.end() || it->second.empty()) {
+            e->platform = e->origPlatform;
+            e->ticoSystem = e->origTicoSystem;
+            e->hasConsoleOverride = false;
+            continue;
+        }
+        const std::string slug = toLowerStr(it->second);
+        if (slug == "switch") {
+            e->platform = "Switch";
+            e->ticoSystem.clear();
+            e->hasConsoleOverride = true;
+        } else if (slug == "homebrew") {
+            e->platform = "Homebrew";
+            e->ticoSystem.clear();
+            e->hasConsoleOverride = true;
+        } else {
+            const auto meta = metaForTicoSystem(slug);
+            const ConsoleOption* opt = findConsoleOption(slug);
+            e->platform = meta.displayName ? meta.displayName : (opt ? opt->name : slug);
+            e->ticoSystem = slug;
+            e->hasConsoleOverride = true;
+        }
+    }
+    rebuildFolders();
+}
+
 void LibraryManager::rebuildFolders() {
     m_folders.clear();
     auto addFolder = [&](const std::string& id, const std::string& title,
@@ -1252,22 +1346,26 @@ void LibraryManager::rebuildFolders() {
     addFolder("switch", "Switch",        0xFF9F48FFu, 0xEE7520FFu, 0xEA28u);
     addFolder("retro",  "Ports & Retro", 0xFFD04DFFu, 0xF0A61EFFu, 0xE338u);
 
-    // Dynamic per-console Tico folders (only created for systems that have ROMs on SD!)
-    std::set<std::string> ticoSystems;
+    // Dynamic per-console folders (auto-created for Tico ROMs AND any game manually assigned to a console!)
+    std::set<std::string> consoleSystems;
     for (const auto& e : m_items) {
-        if (e->kind == EntryKind::TicoRom && !e->ticoSystem.empty())
-            ticoSystems.insert(e->ticoSystem);
+        if (!e || e->kind == EntryKind::Folder) continue;
+        if (e->kind == EntryKind::HomebrewNro && e->hasForwarder) continue;
+        if (!e->ticoSystem.empty())
+            consoleSystems.insert(e->ticoSystem);
     }
-    for (const auto& sys : ticoSystems) {
+    for (const auto& sys : consoleSystems) {
         const auto m = metaForTicoSystem(sys);
         std::string label = m.displayName ? m.displayName : sys;
         addFolder("tico:" + sys, label, m.colTop, m.colBot, m.glyph);
     }
 
     addFolder("hb", "Homebrew", 0x2CE0A6FFu, 0x16B882FFu, 0xE86Fu);
+    addFolder("locked", "Locked Games", 0x3E2F60FFu, 0x1D1633FFu, 0xE897u);
 }
 
 void LibraryManager::startScan(const Config& cfg) {
+    m_consoleOverrides = cfg.consoleOverrides;
     bool alreadyScanning = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
@@ -2117,7 +2215,13 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
         m_items = std::move(merged);
         rebuildIndices();
         if (setOrOrderChanged || !wasReady) {
-            rebuildFolders();
+            if (!m_consoleOverrides.empty()) {
+                Config tmpCfg;
+                tmpCfg.consoleOverrides = m_consoleOverrides;
+                applyConsoleOverrides(tmpCfg);
+            } else {
+                rebuildFolders();
+            }
             listChanged = true;
         }
         m_ready.store(true, std::memory_order_release);
@@ -2153,9 +2257,12 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
             if (it != oldExtras.end() && it->second) {
                 auto kept = std::move(it->second);
                 oldExtras.erase(it);
+                const std::string& keptBasePlat = kept->origPlatform.empty() ? kept->platform : kept->origPlatform;
+                const std::string& keptBaseSys  = kept->origPlatform.empty() ? kept->ticoSystem : kept->origTicoSystem;
                 if (kept->title != inc->title || kept->englishTitle != inc->englishTitle ||
                     kept->publisher != inc->publisher || kept->version != inc->version ||
-                    kept->platform != inc->platform || kept->hasForwarder != inc->hasForwarder ||
+                    keptBasePlat != inc->platform || keptBaseSys != inc->ticoSystem ||
+                    kept->hasForwarder != inc->hasForwarder ||
                     kept->nroPath != inc->nroPath || kept->romPath != inc->romPath ||
                     kept->customIconPath != inc->customIconPath || kept->customHeroPath != inc->customHeroPath ||
                     kept->customLogoPath != inc->customLogoPath || kept->customCoverPath != inc->customCoverPath) {
@@ -2165,7 +2272,12 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
                     kept->englishTitle = inc->englishTitle;
                     kept->publisher = inc->publisher;
                     kept->version = inc->version;
-                    kept->platform = inc->platform;
+                    kept->origPlatform = inc->platform;
+                    kept->origTicoSystem = inc->ticoSystem;
+                    if (!kept->hasConsoleOverride) {
+                        kept->platform = inc->platform;
+                        kept->ticoSystem = inc->ticoSystem;
+                    }
                     kept->hasForwarder = inc->hasForwarder;
                     kept->nroPath = inc->nroPath;
                     kept->romPath = inc->romPath;
@@ -2196,7 +2308,13 @@ bool LibraryManager::update(nxui::GpuDevice& gpu, nxui::Renderer& ren, int maxIc
         rebuildIndices();
         // NEVER set m_ready = true here — Stage 1 owns m_ready so Switch titles always publish first!
         if (changed) {
-            rebuildFolders();
+            if (!m_consoleOverrides.empty()) {
+                Config tmpCfg;
+                tmpCfg.consoleOverrides = m_consoleOverrides;
+                applyConsoleOverrides(tmpCfg);
+            } else {
+                rebuildFolders();
+            }
             listChanged = true;
         }
     }
@@ -2571,7 +2689,7 @@ std::vector<ArtTarget> LibraryManager::allArtTargets() const {
         t.englishTitle    = e->englishTitle;
         t.platform        = e->platform;
         t.ticoSystem      = e->ticoSystem;
-        t.isHomebrew      = (e->kind == EntryKind::HomebrewNro);
+        t.isHomebrew      = e->hasConsoleOverride ? (e->platform == "Homebrew") : (e->kind == EntryKind::HomebrewNro);
         t.customCoverPath = e->customCoverPath;
         out.push_back(std::move(t));
     }
@@ -2609,7 +2727,7 @@ void LibraryManager::rebuildCustomFolders(const Config& cfg) {
         f->folderGlyphCp  = 0xE2C7u; // Folder glyph
         int cnt = 0;
         for (const auto& k : cf.keys) {
-            if (m_byKey.find(k) != m_byKey.end()) ++cnt;
+            if (!cfg.isLocked(k) && m_byKey.find(k) != m_byKey.end()) ++cnt;
         }
         f->folderItemCount = cnt;
     }
@@ -2618,6 +2736,7 @@ void LibraryManager::rebuildCustomFolders(const Config& cfg) {
 std::string LibraryManager::folderTitleForId(const std::string& folderId, const Config* cfg) const {
     if (folderId.empty()) return "All Games";
     if (folderId == "hidden") return "Hidden Titles";
+    if (folderId == "locked") return "Locked Games";
     for (const auto& f : m_folders) {
         if (f->folderId == folderId) return f->title;
     }
@@ -2688,11 +2807,12 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
         });
     };
 
-    // Instant Search mode (Tier A): search across ALL non-folder entries!
+    // Instant Search mode (Tier A): search across ALL unlocked non-folder entries!
     if (!searchFilter.empty()) {
         const std::string qLow = toLowerStr(searchFilter);
         for (auto& e : m_items) {
             if (e->kind == EntryKind::Folder) continue;
+            if (cfg.isLocked(e->key)) continue;
             if (e->kind == EntryKind::HomebrewNro && e->hasForwarder) continue;
             const std::string nm = toLowerStr(displayTitle(*e, cfg));
             const std::string pl = toLowerStr(e->platform);
@@ -2707,34 +2827,53 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
         return out;
     }
 
-    // Refresh folder counts accurately (excluding forwarder-duplicated .nros in Ports & Retro!)
+    auto isEffectiveSwitch = [](const LibraryEntry& e) -> bool {
+        if (e.kind == EntryKind::Folder) return false;
+        if (e.kind == EntryKind::HomebrewNro && e.hasForwarder) return false;
+        if (e.hasConsoleOverride) return e.ticoSystem.empty() && e.platform == "Switch";
+        return e.kind == EntryKind::SwitchTitle;
+    };
+    auto isEffectiveHomebrew = [](const LibraryEntry& e) -> bool {
+        if (e.kind == EntryKind::Folder) return false;
+        if (e.hasConsoleOverride) return e.ticoSystem.empty() && e.platform == "Homebrew";
+        return e.kind == EntryKind::HomebrewNro;
+    };
+
+    // Refresh folder counts accurately (excluding hidden/locked games and forwarder-duplicated .nros!)
     for (auto& f : m_folders) {
         int cnt = 0;
         if (f->folderId == "fav") {
             for (const auto& e : m_items) {
-                if (!cfg.isHidden(e->key) && e->titleId != 0 && cfg.isFavorite(e->titleId)) ++cnt;
+                if (!cfg.isPubliclyExcluded(e->key) && e->titleId != 0 && cfg.isFavorite(e->titleId)) ++cnt;
             }
         } else if (f->folderId == "switch") {
             for (const auto& e : m_items) {
-                if (!cfg.isHidden(e->key) && e->kind == EntryKind::SwitchTitle) ++cnt;
+                if (!cfg.isPubliclyExcluded(e->key) && isEffectiveSwitch(*e)) ++cnt;
             }
         } else if (f->folderId == "retro") {
             for (const auto& e : m_items) {
-                if (cfg.isHidden(e->key)) continue;
+                if (cfg.isPubliclyExcluded(e->key)) continue;
                 if ((e->kind == EntryKind::SwitchTitle ||
-                     (e->kind == EntryKind::HomebrewNro && !e->hasForwarder)) &&
+                     (e->kind == EntryKind::HomebrewNro && !e->hasForwarder) ||
+                     (e->kind == EntryKind::TicoRom && e->hasConsoleOverride)) &&
                     isRetroOrPort(*e)) {
                     ++cnt;
                 }
             }
         } else if (f->folderId == "hb") {
             for (const auto& e : m_items) {
-                if (!cfg.isHidden(e->key) && e->kind == EntryKind::HomebrewNro) ++cnt;
+                if (!cfg.isPubliclyExcluded(e->key) && isEffectiveHomebrew(*e)) ++cnt;
+            }
+        } else if (f->folderId == "locked") {
+            for (const auto& e : m_items) {
+                if (e->kind != EntryKind::Folder && cfg.isLocked(e->key)) ++cnt;
             }
         } else if (f->folderId.rfind("tico:", 0) == 0) {
             const std::string sys = f->folderId.substr(5);
             for (const auto& e : m_items) {
-                if (!cfg.isHidden(e->key) && e->kind == EntryKind::TicoRom && e->ticoSystem == sys) ++cnt;
+                if (cfg.isPubliclyExcluded(e->key) || e->kind == EntryKind::Folder) continue;
+                if (e->kind == EntryKind::HomebrewNro && e->hasForwarder) continue;
+                if (e->ticoSystem == sys) ++cnt;
             }
         }
         f->folderItemCount = cnt;
@@ -2749,6 +2888,8 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
         if (folderPlacement != 2) { // 2 = Hidden: omit all folders from root HOME view
             for (auto& f : m_folders) {
                 if (f->folderId == "hb" && !cfg.showHomebrewFolder) continue;
+                if (f->folderId == "locked" && f->folderItemCount == 0 && !cfg.hasVaultPin()) continue;
+                if (f->folderId.rfind("tico:", 0) == 0 && f->folderItemCount == 0) continue;
                 foldersOut.push_back(f.get());
             }
             for (auto& cf : m_customFolders) {
@@ -2756,38 +2897,46 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
             }
         }
         for (auto& e : m_items) {
-            if (cfg.isHidden(e->key)) continue;
-            if (e->kind == EntryKind::SwitchTitle) {
+            if (cfg.isPubliclyExcluded(e->key)) continue;
+            if (isEffectiveSwitch(*e)) {
                 if (!cfg.showPortsRetroOnHome && isRetroOrPort(*e)) continue;
                 gamesOut.push_back(e.get());
+            } else if (e->kind == EntryKind::SwitchTitle && !e->ticoSystem.empty()) {
+                if (cfg.showPortsRetroOnHome) gamesOut.push_back(e.get());
             }
         }
         if (cfg.showPortsRetroOnHome) {
             for (auto& e : m_items) {
-                if (cfg.isHidden(e->key)) continue;
+                if (cfg.isPubliclyExcluded(e->key)) continue;
+                if (isEffectiveSwitch(*e)) continue;
                 if (e->kind == EntryKind::HomebrewNro && !e->hasForwarder && isRetroOrPort(*e)) {
                     gamesOut.push_back(e.get());
-                } else if (e->kind == EntryKind::TicoRom) {
+                } else if (e->kind == EntryKind::TicoRom && isRetroOrPort(*e)) {
                     gamesOut.push_back(e.get());
                 }
             }
         }
         if (m_switchCount == 0 && !cfg.showPortsRetroOnHome) {
             for (auto& e : m_items) {
-                if (cfg.isHidden(e->key)) continue;
-                if (e->kind == EntryKind::HomebrewNro && !e->hasForwarder)
+                if (cfg.isPubliclyExcluded(e->key)) continue;
+                if (e->kind == EntryKind::HomebrewNro && !e->hasForwarder && !isEffectiveSwitch(*e))
                     gamesOut.push_back(e.get());
             }
         }
+    } else if (folderId == "locked") {
+        for (auto& e : m_items) {
+            if (e->kind != EntryKind::Folder && cfg.isLocked(e->key)) gamesOut.push_back(e.get());
+        }
     } else if (folderId == "hidden") {
         for (auto& e : m_items) {
-            if (cfg.isHidden(e->key)) gamesOut.push_back(e.get());
+            if (cfg.isHidden(e->key) && !cfg.isLocked(e->key)) gamesOut.push_back(e.get());
         }
     } else if (folderId.rfind("custom:", 0) == 0) {
         int idx = -1;
         try { idx = std::stoi(folderId.substr(7)); } catch (...) {}
         if (idx >= 0 && idx < static_cast<int>(cfg.customFolders.size())) {
             for (const auto& k : cfg.customFolders[idx].keys) {
+                if (cfg.isLocked(k)) continue;
                 auto it = m_byKey.find(k);
                 if (it != m_byKey.end() && it->second) gamesOut.push_back(it->second);
             }
@@ -2796,20 +2945,23 @@ std::vector<LibraryEntry*> LibraryManager::buildView(const std::string& folderId
         const bool isTicoFolder = (folderId.rfind("tico:", 0) == 0);
         const std::string ticoSys = isTicoFolder ? folderId.substr(5) : std::string{};
         for (auto& e : m_items) {
-            if (cfg.isHidden(e->key)) continue;
+            if (cfg.isPubliclyExcluded(e->key)) continue;
             bool match = false;
             if (folderId == "fav") {
                 match = (e->titleId != 0 && cfg.isFavorite(e->titleId));
             } else if (folderId == "switch") {
-                match = (e->kind == EntryKind::SwitchTitle);
+                match = isEffectiveSwitch(*e);
             } else if (folderId == "retro") {
                 match = ((e->kind == EntryKind::SwitchTitle ||
-                          (e->kind == EntryKind::HomebrewNro && !e->hasForwarder)) &&
+                          (e->kind == EntryKind::HomebrewNro && !e->hasForwarder) ||
+                          (e->kind == EntryKind::TicoRom && e->hasConsoleOverride)) &&
                          isRetroOrPort(*e));
             } else if (folderId == "hb") {
-                match = (e->kind == EntryKind::HomebrewNro);
+                match = isEffectiveHomebrew(*e);
             } else if (isTicoFolder) {
-                match = (e->kind == EntryKind::TicoRom && e->ticoSystem == ticoSys);
+                match = (e->kind != EntryKind::Folder &&
+                         !(e->kind == EntryKind::HomebrewNro && e->hasForwarder) &&
+                         e->ticoSystem == ticoSys);
             }
             if (match) gamesOut.push_back(e.get());
         }

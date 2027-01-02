@@ -66,6 +66,11 @@ void GpuDevice::remountDisplayForCaptureMitm() {
     // No-op — Frame Tap mitm remount is Switch/deko3d only
 }
 
+bool GpuDevice::setDockedPresentation(bool docked) {
+    (void)docked;
+    return false;
+}
+
 bool GpuDevice::downloadFramebufferRgba(std::vector<uint8_t>& outRgba,
                                         int& outW, int& outH,
                                         bool halfRes) {
